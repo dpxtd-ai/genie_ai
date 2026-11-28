@@ -44,6 +44,16 @@ export interface GithubSyncConfig {
 const VALID_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 const VALID_BRANCH_RE = /^[a-zA-Z0-9._/-]+$/;
 
+export function isStaticGithubHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'github.com' ||
+    host === 'www.github.com' ||
+    host === 'raw.githubusercontent.com' ||
+    host.endsWith('.github.io')
+  );
+}
+
 export function normalizeBackendUrl(rawUrl?: string): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return '';
@@ -52,10 +62,30 @@ export function normalizeBackendUrl(rawUrl?: string): string {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return '';
     }
+    if (isStaticGithubHost(parsed.hostname)) {
+      return '';
+    }
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
     return `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
   } catch {
     return '';
+  }
+}
+
+export function validateBackendUrl(rawUrl?: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return 'Backend Server URL must start with http:// or https://.';
+    }
+    if (isStaticGithubHost(parsed.hostname)) {
+      return 'GitHub repository and GitHub Pages URLs are static and cannot run the API server. Leave this blank on the hosted app, or enter your live Cloud Run / Node server URL.';
+    }
+    return null;
+  } catch {
+    return 'Backend Server URL must be a valid http:// or https:// URL.';
   }
 }
 

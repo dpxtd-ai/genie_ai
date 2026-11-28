@@ -52,7 +52,7 @@ import {
   testGithubConnection,
   normalizeDoc,
   normalizeChunk,
-  normalizeBackendUrl,
+  validateBackendUrl,
   buildApiUrl,
   synthesizeReadableAnswerFromChunks
 } from './githubStore';
@@ -1347,19 +1347,38 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     try {
       // Step 1: Call server-side vector DB + Gemini LLM endpoint
       try {
-        const res = await fetch(buildApiUrl('/api/rag/query', githubConfig), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            question: questionText,
-            minSimilarityScore: 0.50,
-            topK: 4,
-            userRoles: ['Public', 'InternalEmployee', 'ConfidentialAdmin']
-          }),
-          signal: AbortSignal.timeout(20000)
+        const payloadBody = JSON.stringify({
+          question: questionText,
+          minSimilarityScore: 0.50,
+          topK: 4,
+          userRoles: ['Public', 'InternalEmployee', 'ConfidentialAdmin']
         });
+        const primaryUrl = buildApiUrl('/api/rag/query', githubConfig);
+        let res: Response | null = null;
+        try {
+          res = await fetch(primaryUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+            signal: AbortSignal.timeout(20000)
+          });
+        } catch {
+          res = null;
+        }
+        if ((!res || !res.ok) && primaryUrl !== '/api/rag/query') {
+          try {
+            res = await fetch('/api/rag/query', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: payloadBody,
+              signal: AbortSignal.timeout(20000)
+            });
+          } catch {
+            res = null;
+          }
+        }
 
-        if (res.ok) {
+        if (res && res.ok) {
           const data = await res.json();
           let finalAnswer = typeof data.answer === 'string' ? data.answer : '';
           const sourceChunks = Array.isArray(data.sources) ? data.sources : [];
@@ -2635,12 +2654,22 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
             </div>
 
             <div className="space-y-2">
-              <label className="text-xs font-semibold text-slate-300 block">
-                Backend Server URL <span className="font-normal text-slate-400">(Optional — bridges GitHub Pages to your hosted server)</span>
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-slate-300 block">
+                  Backend Server URL <span className="font-normal text-slate-400">(Optional — live Node/Cloud Run server URL only, NOT a github.com repo link)</span>
+                </label>
+                {ghDraft.backendUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setGhDraft({ ...ghDraft, backendUrl: '' })}
+                    className="text-[11px] text-rose-400 hover:text-rose-300 shrink-0">
+                    Clear
+                  </button>
+                )}
+              </div>
               <input
                 type="url"
-                placeholder="https://your-server.run.app (leave blank on standalone GitHub Pages)"
+                placeholder="https://your-live-server.run.app (leave blank on the hosted app)"
                 value={ghDraft.backendUrl || ''}
                 onChange={(e) => setGhDraft({ ...ghDraft, backendUrl: e.target.value })}
                 className={`w-full px-3 py-2 text-xs font-mono rounded-xl border focus:outline-none focus:ring-2 focus:ring-sky-500 ${
@@ -2671,12 +2700,12 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     onClick={async () => {
-                      const rawBackend = (ghDraft.backendUrl || '').trim();
-                      if (rawBackend && !normalizeBackendUrl(rawBackend)) {
+                      const backendErr = validateBackendUrl(ghDraft.backendUrl);
+                      if (backendErr) {
                         setGithubTestResult({
                           ok: false,
                           canPush: false,
-                          message: 'Backend Server URL must start with http:// or https://.'
+                          message: backendErr
                         });
                         return;
                       }
@@ -2734,12 +2763,12 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
               </button>
               <button
                 onClick={async () => {
-                  const rawBackend = (ghDraft.backendUrl || '').trim();
-                  if (rawBackend && !normalizeBackendUrl(rawBackend)) {
+                  const backendErr = validateBackendUrl(ghDraft.backendUrl);
+                  if (backendErr) {
                     setGithubTestResult({
                       ok: false,
                       canPush: false,
-                      message: 'Backend Server URL must be a valid http:// or https:// URL.'
+                      message: backendErr
                     });
                     return;
                   }

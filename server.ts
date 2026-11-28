@@ -53,8 +53,8 @@ app.use((req: Request, res: Response, next) => {
 });
 
 // Initialize GoogleGenAI SDK on server side with User-Agent header as required
-function getAiClient(customKey?: string): { ai: GoogleGenAI | null; apiKey: string } {
-  const key = (customKey && customKey.trim().length > 0) ? customKey.trim() : (process.env.GEMINI_API_KEY || '');
+function getAiClient(): { ai: GoogleGenAI | null; apiKey: string } {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
   if (!key) return { ai: null, apiKey: '' };
   try {
     return {
@@ -629,7 +629,7 @@ async function getEmbedding(text: string): Promise<number[]> {
   if (ai && apiKey) {
     try {
       const response = await ai.models.embedContent({
-        model: 'gemini-embedding-2-preview',
+        model: 'gemini-embedding-2',
         contents: text,
       });
       const anyResp = response as any;
@@ -949,7 +949,8 @@ app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
     provider: 'PostgreSQL pgvector / SQL Server Compatible Vector Engine',
     version: '1.0.0',
     documentsCount: documentsDatabase.size,
-    chunksCount: chunksDatabase.size
+    chunksCount: chunksDatabase.size,
+    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim())
   });
 });
 
@@ -957,9 +958,8 @@ app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
 const CANDIDATE_LLM_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-3.6-flash',
-  'gemini-3.8-flash'
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite'
 ];
 
 function synthesizeReadableAnswerFromChunks(
@@ -1025,15 +1025,15 @@ async function callGeminiWithFallback(
   params: {
     contents: any;
     config?: any;
-  },
-  customApiKey?: string
+  }
 ): Promise<string | null> {
-  const { ai, apiKey } = getAiClient(customApiKey);
+  const { ai, apiKey } = getAiClient();
   if (!ai || !apiKey) {
     lastLlmErrorDetails = 'No GEMINI_API_KEY environment variable detected on server.';
     return null;
   }
 
+  const errors: string[] = [];
   for (const model of CANDIDATE_LLM_MODELS) {
     try {
       const resp = await ai.models.generateContent({
@@ -1048,10 +1048,11 @@ async function callGeminiWithFallback(
       }
     } catch (err: any) {
       const errorMsg = err?.message || String(err);
-      lastLlmErrorDetails = `Model ${model} failed (${err?.status || err?.code || 'error'}): ${errorMsg}`;
+      errors.push(`${model} (${err?.status || err?.code || 'error'}): ${errorMsg}`);
       console.warn(`Model ${model} unavailable (${err?.status || err?.code || 'error'}), trying next model...`);
     }
   }
+  lastLlmErrorDetails = errors.length > 0 ? errors[0] : 'All candidate Gemini models failed to respond.';
   return null;
 }
 
@@ -1060,80 +1061,39 @@ function formatDirectLlmFallbackResponse(
   errorDetail: string | null
 ): string {
   let explanation = '';
-  if (errorDetail?.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errorDetail?.includes('API_KEY_SERVICE_BLOCKED') || errorDetail?.includes('401')) {
+  if (
+    errorDetail?.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    errorDetail?.includes('API_KEY_SERVICE_BLOCKED') ||
+    errorDetail?.includes('API_KEY_INVALID') ||
+    errorDetail?.includes('PERMISSION_DENIED') ||
+    errorDetail?.includes('401') ||
+    errorDetail?.includes('403')
+  ) {
     explanation = `
 
 ---
 
-> ⚠️ **Google Cloud Authentication Notice ('401 ACCESS_TOKEN_TYPE_UNSUPPORTED' / 'API_KEY_SERVICE_BLOCKED')**:
-> The API key being used is blocked from accessing the Google Generative Language API.
-> 
-> **Why this happens:**
-> 1. In Google Cloud Console, this API key has **"API restrictions"** enabled where **"Generative Language API"** is not permitted.
-> 2. Or, if this key was previously committed to a public Git repository, Google Cloud's automated secret scanner permanently blocked it from Generative AI endpoints for security.
-> 
-> **How to fix in 1 minute:**
-> 1. Open [Google AI Studio API Keys](https://aistudio.google.com/apikey).
-> 2. Click **"Create API key"** and select **"Create in new project"** (creates an unrestricted, active key).
-> 3. Click the **"AI Key"** button in the top navigation bar of this app, paste the new key, and click **Save Key**.`;
+> **Gemini Server Secret Check Needed:**
+> The server's \`GEMINI_API_KEY\` could not authenticate with the Gemini API.
+>
+> **How to fix for all users:**
+> 1. Open [Google AI Studio API Keys](https://aistudio.google.com/apikey) and create an active key in a new project.
+> 2. Update the \`GEMINI_API_KEY\` secret in **Settings > Secrets** (or your server environment) and restart/redeploy the app.`;
   }
 
   return `### AI Generation Notice
 
-No relevant vector documents were found in the knowledge base matching **"${question}"**. In accordance with **Requirement #7**, the query was routed directly to the Gemini LLM.
+No relevant vector documents were found in the knowledge base matching **"${question}"**. In accordance with **Requirement #7**, the query was routed directly to the server-side Gemini LLM.
 
-**Inference Status:** The Gemini LLM API call did not return a response.
+**Inference Status:** The server Gemini API call did not return a response.
 * **Provider Diagnostic:** ${errorDetail || 'Google Generative AI service could not be reached.'}${explanation}
 
 ---
 
-### How to Enable Dynamic Live Responses:
-1. Generate an active Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
-2. Ensure **"Generative Language API"** is enabled in your Google Cloud Console without restrictive IP or service blocks.
-3. Enter your active key in the **AI Key Settings** dialog in the app or configure \`GEMINI_API_KEY\` in your environment.`;
+### How to Enable Dynamic Live Responses for All Users:
+1. Ensure an active \`GEMINI_API_KEY\` from [Google AI Studio](https://aistudio.google.com/apikey) is configured in **Settings > Secrets** (or server environment).
+2. Ensure **Generative Language API** is enabled without restrictive service blocks.`;
 }
-
-// API Key Validation Endpoint
-app.post(['/api/gemini/validate-key', '/api/v1/gemini/validate-key'], requireAdminAuth, async (req: Request, res: Response) => {
-  const { apiKey } = req.body;
-  if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length === 0) {
-    return res.status(400).json({ valid: false, error: 'API key is required' });
-  }
-
-  const trimmedKey = apiKey.trim();
-  const { ai } = getAiClient(trimmedKey);
-  if (!ai) {
-    return res.status(400).json({ valid: false, error: 'Could not initialize GoogleGenAI client with the provided key.' });
-  }
-
-  for (const model of CANDIDATE_LLM_MODELS) {
-    try {
-      const testResp = await ai.models.generateContent({
-        model,
-        contents: 'Hi'
-      });
-      if (testResp.text) {
-        return res.json({ valid: true, modelUsed: model, message: 'Gemini API key is active and successfully authenticated!' });
-      }
-    } catch (err: any) {
-      const errorMsg = err?.message || String(err);
-      const isBlocked = errorMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errorMsg.includes('API_KEY_SERVICE_BLOCKED') || err?.status === 401;
-      if (isBlocked) {
-        return res.json({
-          valid: false,
-          error: errorMsg,
-          reason: 'API_KEY_BLOCKED_OR_UNSUPPORTED',
-          message: 'This key was rejected by Google (401 ACCESS_TOKEN_TYPE_UNSUPPORTED / API_KEY_SERVICE_BLOCKED). Please generate a fresh key in a new project at https://aistudio.google.com/apikey.'
-        });
-      }
-    }
-  }
-
-  return res.json({
-    valid: false,
-    error: 'All candidate models failed to authenticate with this key.'
-  });
-});
 
 // Step 6, 7, 8: RAG Query Endpoint
 app.post(['/api/rag/query', '/api/v1/rag/query'], async (req: Request, res: Response) => {
@@ -1142,8 +1102,7 @@ app.post(['/api/rag/query', '/api/v1/rag/query'], async (req: Request, res: Resp
     minSimilarityScore = 0.55,
     topK = 4,
     departmentFilter,
-    userRoles = ['Public'],
-    apiKey: requestApiKey
+    userRoles = ['Public']
   } = req.body;
 
   if (!question || typeof question !== 'string') {
@@ -1269,16 +1228,13 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
     promptToSend = question;
   }
 
-  const generated = await callGeminiWithFallback(
-    {
-      contents: promptToSend,
-      config: {
-        systemInstruction,
-        temperature: contextFound ? 0.1 : 0.7,
-      }
-    },
-    requestApiKey
-  );
+  const generated = await callGeminiWithFallback({
+    contents: promptToSend,
+    config: {
+      systemInstruction,
+      temperature: contextFound ? 0.1 : 0.7,
+    }
+  });
 
   if (generated) {
     answerText = generated;
@@ -1351,6 +1307,7 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
     answer: answerText,
     contextFound,
     executionMode,
+    llmError: generated ? null : lastLlmErrorDetails,
     retrievedChunksCount: relevantChunks.length,
     sources: relevantChunks.map(c => ({
       chunkId: c.id,

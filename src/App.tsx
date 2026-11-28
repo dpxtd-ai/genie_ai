@@ -28,7 +28,6 @@ import {
   Layers,
   HelpCircle,
   Database,
-  Key,
   HardDrive,
   Search,
   Tag,
@@ -99,6 +98,8 @@ interface ChatMessage {
   citations?: any[];
   executionMode?: string;
   durationMs?: number;
+  pipelineSteps?: string[];
+  needsSetup?: boolean;
 }
 
 interface StoredDoc {
@@ -328,6 +329,7 @@ export default function App() {
   ]);
   const [userInput, setUserInput] = useState('');
   const [isAiThinking, setIsAiThinking] = useState(false);
+  const [thinkingSteps, setThinkingSteps] = useState<Array<{ label: string; state: 'active' | 'done' | 'fallback' }>>([]);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
   // Code Modal State
@@ -368,13 +370,6 @@ export default function App() {
     }
   }, [clientChunks]);
 
-  // Custom Gemini API Key State
-  const [customApiKey, setCustomApiKey] = useState<string>(() => localStorage.getItem('gemini_custom_key') || '');
-  const [showKeyModal, setShowKeyModal] = useState(false);
-  const [keyInput, setKeyInput] = useState(customApiKey);
-  const [testingKey, setTestingKey] = useState(false);
-  const [testResult, setTestResult] = useState<{ success?: boolean; message?: string } | null>(null);
-
   // Global GitHub Sync & Force-Delete State
   const [githubConfig, setGithubConfig] = useState<GithubSyncConfig>(() => loadGithubSyncConfig());
   const [showGithubModal, setShowGithubModal] = useState(false);
@@ -387,130 +382,6 @@ export default function App() {
   const [forceDeleteModal, setForceDeleteModal] = useState<{ mode: 'single'; doc: StoredDoc } | { mode: 'all' } | null>(null);
   const [forceDeleteConfirmText, setForceDeleteConfirmText] = useState('');
   const [isForceDeleting, setIsForceDeleting] = useState(false);
-
-  // Direct Browser Gemini Caller (for Static GitHub Pages / Frontend Deployment)
-  const callGeminiDirectlyFromBrowser = async (
-    apiKey: string,
-    prompt: string,
-    systemInstruction?: string,
-    temperature = 0.15
-  ): Promise<string> => {
-    const models = [
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
-      'gemini-3.6-flash',
-      'gemini-3.8-flash',
-      'gemini-flash-latest'
-    ];
-
-    let lastError = '';
-
-    for (const model of models) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
-        const payload: any = {
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: prompt }]
-            }
-          ],
-          generationConfig: {
-            temperature,
-            maxOutputTokens: 4096
-          }
-        };
-        if (systemInstruction) {
-          payload.systemInstruction = {
-            parts: [{ text: systemInstruction }]
-          };
-        }
-
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey.trim()
-          },
-          body: JSON.stringify(payload)
-        });
-
-        if (resp.ok) {
-          const data = await resp.json();
-          const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text) return text.trim();
-        } else {
-          const errJson = await resp.json().catch(() => ({}));
-          lastError = errJson.error?.message || `HTTP ${resp.status} ${resp.statusText}`;
-        }
-      } catch (e: any) {
-        lastError = e?.message || String(e);
-      }
-    }
-
-    throw new Error(lastError || 'Gemini request could not be completed.');
-  };
-
-  const handleTestKey = async () => {
-    if (!keyInput.trim()) {
-      setTestResult({ success: false, message: 'Please enter an API key to test.' });
-      return;
-    }
-    setTestingKey(true);
-    setTestResult(null);
-
-    // 1. Try server-side validation first (for Node/Cloud Run/Local environments)
-    try {
-      const res = await fetch(buildApiUrl('/api/gemini/validate-key', githubConfig), {
-        method: 'POST',
-        headers: getAdminHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ apiKey: keyInput.trim() })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.valid) {
-          setTestResult({
-            success: true,
-            message: `Authentication succeeded! Model "${data.modelUsed}" responded successfully.`
-          });
-          setTestingKey(false);
-          return;
-        } else {
-          setTestResult({
-            success: false,
-            message: data.message || data.error || 'Key authentication failed.'
-          });
-          setTestingKey(false);
-          return;
-        }
-      }
-    } catch {
-      // Backend endpoint not found (expected when hosted statically on GitHub Pages)
-    }
-
-    // 2. Direct browser test (for static GitHub Pages hosting)
-    try {
-      const text = await callGeminiDirectlyFromBrowser(keyInput.trim(), 'Respond with: "Gemini connected successfully!"');
-      if (text) {
-        setTestResult({
-          success: true,
-          message: `Direct browser connection succeeded! Gemini response: "${text}". Your key is active and ready.`
-        });
-      } else {
-        setTestResult({
-          success: false,
-          message: 'Direct API call did not return a response.'
-        });
-      }
-    } catch (directErr: any) {
-      setTestResult({
-        success: false,
-        message: `Validation failed: ${directErr.message || String(directErr)}`
-      });
-    } finally {
-      setTestingKey(false);
-    }
-  };
 
   useEffect(() => {
     fetchDocuments();
@@ -923,7 +794,6 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
       setActiveOption('chat');
     }
     setShowGithubModal(false);
-    setShowKeyModal(false);
     setShowCodeModal(false);
     setForceDeleteModal(null);
 
@@ -1472,117 +1342,165 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
     setChatMessages((prev) => [...prev, userMsg]);
     setIsAiThinking(true);
+    setThinkingSteps([{ label: 'Searching into vector knowledge base...', state: 'active' }]);
 
-    // Step 1: Try full-stack vector DB endpoint first
     try {
-      const res = await fetch(buildApiUrl('/api/rag/query', githubConfig), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: questionText,
-          minSimilarityScore: 0.50,
-          topK: 4,
-          userRoles: ['Public', 'InternalEmployee', 'ConfidentialAdmin'],
-          apiKey: customApiKey || undefined
-        })
+      // Step 1: Call server-side vector DB + Gemini LLM endpoint
+      try {
+        const res = await fetch(buildApiUrl('/api/rag/query', githubConfig), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: questionText,
+            minSimilarityScore: 0.50,
+            topK: 4,
+            userRoles: ['Public', 'InternalEmployee', 'ConfidentialAdmin']
+          }),
+          signal: AbortSignal.timeout(20000)
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          let finalAnswer = typeof data.answer === 'string' ? data.answer : '';
+          const sourceChunks = Array.isArray(data.sources) ? data.sources : [];
+          let usedLlm = false;
+
+          if (data.contextFound) {
+            setThinkingSteps([
+              { label: `Searched vector store — matched ${data.retrievedChunksCount || sourceChunks.length || 1} chunk(s)`, state: 'done' },
+              { label: 'Answering with the help of LLM...', state: 'active' }
+            ]);
+            if (!finalAnswer && sourceChunks.length > 0) {
+              finalAnswer = synthesizeReadableAnswerFromChunks(sourceChunks);
+            }
+            usedLlm = !data.llmError && !finalAnswer.includes('### Key Details from Knowledge Base');
+          } else {
+            setThinkingSteps([
+              { label: 'Searched vector store — no matching context found', state: 'fallback' },
+              { label: 'Routing directly to server LLM to answer...', state: 'active' }
+            ]);
+            usedLlm = !data.llmError && !finalAnswer.startsWith('### AI Generation Notice');
+          }
+
+          const assistantMsg: ChatMessage = {
+            id: (Date.now() + 1).toString(),
+            sender: 'assistant',
+            text: finalAnswer,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            contextFound: Boolean(data.contextFound),
+            retrievedCount: data.retrievedChunksCount,
+            sources: data.sources,
+            citations: data.citations,
+            executionMode: data.executionMode,
+            durationMs: data.metrics?.totalDurationMs,
+            pipelineSteps: data.contextFound
+              ? [
+                  `Searched vector store (matched ${data.retrievedChunksCount || sourceChunks.length || 1} chunk(s))`,
+                  usedLlm ? 'Answered with the help of LLM' : 'Synthesized cited answer from vector chunks'
+                ]
+              : [
+                  'Searched vector store (no context found)',
+                  usedLlm ? 'Answered directly with the help of server LLM' : 'Server LLM returned configuration notice'
+                ]
+          };
+          setChatMessages((prev) => [...prev, assistantMsg]);
+          return;
+        }
+      } catch {
+        // Backend server not reachable (e.g. static hosting without Backend Server URL configured)
+      }
+
+      // Step 2: Ensure chunks are hydrated before client-side vector search fallback
+      let activeChunks = clientChunks;
+      if (activeChunks.length === 0) {
+        try {
+          const loaded = await fetchDocuments();
+          if (loaded.chunks.length > 0) {
+            activeChunks = loaded.chunks;
+          }
+        } catch {
+          // Proceed with empty chunks -> direct LLM notice
+        }
+      }
+
+      const scoredChunks = activeChunks.map(chunk => {
+        const { score, matchedWords } = scoreChunkRelevance(questionText, chunk);
+        return { ...chunk, score, matchedWords };
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        const assistantMsg: ChatMessage = {
-          id: (Date.now() + 1).toString(),
-          sender: 'assistant',
-          text: data.answer,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          contextFound: data.contextFound,
-          retrievedCount: data.retrievedChunksCount,
-          sources: data.sources,
-          citations: data.citations,
-          executionMode: data.executionMode,
-          durationMs: data.metrics?.totalDurationMs
-        };
-        setChatMessages((prev) => [...prev, assistantMsg]);
-        setIsAiThinking(false);
+      const docMaxScore = new Map<string, number>();
+      for (const c of scoredChunks) {
+        docMaxScore.set(c.docId, Math.max(docMaxScore.get(c.docId) || 0, c.score));
+      }
+
+      const topDocScore = Array.from(docMaxScore.values()).reduce((max, s) => Math.max(max, s), 0);
+
+      // Step 3: Check if vector / file context matched
+      const contextFound = topDocScore >= 0.30;
+
+      if (contextFound) {
+        const docThreshold = Math.max(0.30, topDocScore * 0.72);
+        const matchedDocIds = new Set(
+          Array.from(docMaxScore.entries())
+            .filter(([, score]) => score >= docThreshold)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 2)
+            .map(([docId]) => docId)
+        );
+
+        const retrievedChunks = scoredChunks
+          .filter(c => matchedDocIds.has(c.docId))
+          .sort((a, b) => {
+            const docScoreDiff = (docMaxScore.get(b.docId) || 0) - (docMaxScore.get(a.docId) || 0);
+            if (Math.abs(docScoreDiff) > 0.001) return docScoreDiff;
+            if (a.docId === b.docId) return a.chunkIndex - b.chunkIndex;
+            return a.docId.localeCompare(b.docId);
+          })
+          .slice(0, 6);
+
+        setThinkingSteps([
+          { label: `Searched vector store — matched ${retrievedChunks.length} chunk(s)`, state: 'done' },
+          { label: 'Synthesizing cited answer from matched chunks...', state: 'active' }
+        ]);
+
+        const answerText = synthesizeReadableAnswerFromChunks(retrievedChunks);
+
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            sender: 'assistant',
+            text: answerText,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            contextFound: true,
+            executionMode: 'ClientSideRAG',
+            retrievedCount: retrievedChunks.length,
+            sources: Array.from(new Set(retrievedChunks.map(c => c.title))),
+            citations: retrievedChunks.map(c => ({
+              citationLabel: `Doc: ${c.title} #${c.chunkIndex}`,
+              documentTitle: c.title,
+              chunkIndex: c.chunkIndex,
+              similarityScore: Math.min(Math.round(c.score * 100) / 100, 1),
+              department: c.department || 'General',
+              snippet: c.content.slice(0, 150) + '...'
+            })),
+            pipelineSteps: [
+              `Searched vector store (matched ${retrievedChunks.length} chunk(s))`,
+              'Synthesized cited answer from vector chunks'
+            ]
+          }
+        ]);
         return;
       }
-    } catch {
-      // Backend / Vector DB connection not available (e.g. GitHub Pages or DB down)
-    }
 
-    // Step 2: Score all stored files & chunks from local persistent store
-    const scoredChunks = clientChunks.map(chunk => {
-      const { score, matchedWords } = scoreChunkRelevance(questionText, chunk);
-      return { ...chunk, score, matchedWords };
-    });
+      // Vector NOT matched and backend server was unreachable
+      const answerText = `### Server Connection Needed for Direct LLM
 
-    const docMaxScore = new Map<string, number>();
-    for (const c of scoredChunks) {
-      docMaxScore.set(c.docId, Math.max(docMaxScore.get(c.docId) || 0, c.score));
-    }
+Searched vector knowledge base and found **no matching documents** for **"${questionText}"**.
 
-    const topDocScore = Array.from(docMaxScore.values()).reduce((max, s) => Math.max(max, s), 0);
-
-    // Step 3: Check if vector / file context matched (require solid relevance, block weak noise)
-    const contextFound = topDocScore >= 0.30;
-    let answerText = '';
-
-    if (contextFound) {
-      // Keep only documents close to the top matching document so unrelated docs never leak in
-      const docThreshold = Math.max(0.30, topDocScore * 0.72);
-      const matchedDocIds = new Set(
-        Array.from(docMaxScore.entries())
-          .filter(([, score]) => score >= docThreshold)
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 2)
-          .map(([docId]) => docId)
-      );
-
-      // Retrieve all chunks from the winning matched document(s), ordered by doc rank then chunkIndex
-      const retrievedChunks = scoredChunks
-        .filter(c => matchedDocIds.has(c.docId))
-        .sort((a, b) => {
-          const docScoreDiff = (docMaxScore.get(b.docId) || 0) - (docMaxScore.get(a.docId) || 0);
-          if (Math.abs(docScoreDiff) > 0.001) return docScoreDiff;
-          if (a.docId === b.docId) return a.chunkIndex - b.chunkIndex;
-          return a.docId.localeCompare(b.docId);
-        })
-        .slice(0, 6);
-
-      const contextBlock = retrievedChunks
-        .map(c => `--- [Doc: ${c.title} #${c.chunkIndex}] (Relevance: ${(Math.min(c.score, 1) * 100).toFixed(0)}%) ---\n${c.content}`)
-        .join('\n\n');
-
-      if (customApiKey) {
-        try {
-          const systemPrompt = `You are Genie, a principal software engineer and enterprise AI assistant.
-Your objective is to provide a clear, complete, well-structured, and authoritative answer grounded strictly in the retrieved context.
-
-CRITICAL QUALITY STANDARDS:
-1. CONTEXT GROUNDING & CITATIONS:
-   - Ground your answer thoroughly in the provided document context chunks.
-   - Cite the sources inline with [Doc: <Title> #<Index>] when referencing statements, profiles, concepts, or pros/cons from them.
-2. COMPLETENESS & STRUCTURE:
-   - Start with a direct, natural answer to the user's question.
-   - Organize supporting details under clear Markdown headings (###) and concise bullet points with bold key terms.
-   - When asked for "Pros and Cons" or technical implementation details, include thorough explanations and include code examples only when relevant to the question/context.
-   - NEVER leave any section or bullet incomplete or include unrelated documents.`;
-
-          const promptToSend = `=== RETRIEVED KNOWLEDGE BASE CONTEXT ===
-${contextBlock}
-
-=== USER QUESTION ===
-${questionText}
-
-Please answer the user's question thoroughly and cleanly according to the quality standards above, with inline [Doc: <Title> #<Index>] citations.`;
-
-          const llmResponse = await callGeminiDirectlyFromBrowser(customApiKey, promptToSend, systemPrompt, 0.1);
-          answerText = llmResponse || synthesizeReadableAnswerFromChunks(retrievedChunks);
-        } catch {
-          answerText = synthesizeReadableAnswerFromChunks(retrievedChunks);
-        }
-      } else {
-        answerText = synthesizeReadableAnswerFromChunks(retrievedChunks);
-      }
+* **Why no LLM answer appeared:** Gemini inference runs on the application server so it works consistently for every user without browser keys. This static view could not reach the backend API server.
+* **Next Step:** Open the live full-stack app URL, or have an Admin configure the **Backend Server URL** in GitHub Sync settings.
+* **Note:** Any question matching your uploaded documents continues to answer directly from the synced vector store.`;
 
       setChatMessages((prev) => [
         ...prev,
@@ -1591,56 +1509,35 @@ Please answer the user's question thoroughly and cleanly according to the qualit
           sender: 'assistant',
           text: answerText,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          contextFound: true,
-          executionMode: 'ClientSideRAG',
-          retrievedCount: retrievedChunks.length,
-          sources: Array.from(new Set(retrievedChunks.map(c => c.title))),
-          citations: retrievedChunks.map(c => ({
-            citationLabel: `Doc: ${c.title} #${c.chunkIndex}`,
-            documentTitle: c.title,
-            chunkIndex: c.chunkIndex,
-            similarityScore: Math.min(Math.round(c.score * 100) / 100, 1),
-            department: c.department || 'General',
-            snippet: c.content.slice(0, 150) + '...'
-          }))
+          contextFound: false,
+          executionMode: 'DirectLlmFallback',
+          retrievedCount: 0,
+          sources: [],
+          citations: [],
+          needsSetup: true,
+          pipelineSteps: [
+            'Searched vector store (no context found)',
+            'Backend server URL needed for direct LLM in static mode'
+          ]
         }
       ]);
-      setIsAiThinking(false);
-      return;
-    } else {
-      // "IF VECTOR NOT MATCHED THEN GO FOR LLM CURRENT FLOW" (Requirement #7):
-      if (customApiKey) {
-        try {
-          const systemPrompt = `You are Genie, a principal software engineer and knowledgeable assistant. 
-The user is asking a question directly without custom vector documents in the knowledge base.
-Provide a comprehensive, accurate, practical, and well-structured answer to the user's question.
-Use clean markdown with headings (###), bold key terms, bullet points, and code snippets where appropriate.`;
-
-          const llmResponse = await callGeminiDirectlyFromBrowser(customApiKey, questionText, systemPrompt);
-          answerText = llmResponse;
-        } catch (geminiErr: any) {
-          answerText = `### Direct Gemini Request Notice (Requirement #7)\n\nNo relevant vector documents were found matching **"${questionText}"**, so the query was routed directly to Gemini LLM.\n\n* **Status:** ${geminiErr.message || String(geminiErr)}\n\nPlease click **AI Key** in the top bar to verify or update your key.`;
+    } catch (unexpectedErr: any) {
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: (Date.now() + 1).toString(),
+          sender: 'assistant',
+          text: `### Query Fallback Notice\n\nUnable to complete the request for **"${questionText}"** (${unexpectedErr?.message || 'unexpected error'}). Please try again.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          contextFound: false,
+          executionMode: 'DirectLlmFallback',
+          pipelineSteps: ['Vector search interrupted — recovered gracefully']
         }
-      } else {
-        answerText = `### AI Service Notice (Requirement #7)\n\nNo relevant vector documents were found in your stored files matching **"${questionText}"**.\n\n* **Live LLM Inference:** You are running in client-side static mode (e.g. GitHub Pages). To enable live AI responses for any question, click the **AI Key** button in the top navigation bar and enter your Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).\n* **Document Grounding:** Upload documents in the **Upload Documents** tab to index them into vector storage.`;
-      }
+      ]);
+    } finally {
+      setIsAiThinking(false);
+      setThinkingSteps([]);
     }
-
-    setChatMessages((prev) => [
-      ...prev,
-      {
-        id: (Date.now() + 1).toString(),
-        sender: 'assistant',
-        text: answerText,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        contextFound: false,
-        executionMode: 'DirectLlmFallback',
-        retrievedCount: 0,
-        sources: [],
-        citations: []
-      }
-    ]);
-    setIsAiThinking(false);
   };
 
   const copyCode = (text: string) => {
@@ -1738,23 +1635,6 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
                   <Globe className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">GitHub Sync</span>
                   {(githubConfig.token || serverGithubConfigured) && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
-                </button>
-
-                {/* AI Key Configuration Button */}
-                <button
-                  onClick={() => {
-                    setKeyInput(customApiKey);
-                    setShowKeyModal(true);
-                  }}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-colors border ${
-                    customApiKey
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20'
-                      : isDark ? 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800' : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-xs'
-                  }`}
-                  title="Configure Gemini API Key">
-                  <Key className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">AI Key</span>
-                  {customApiKey && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
                 </button>
 
                 {/* Code Explorer / Export */}
@@ -2139,20 +2019,81 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
                         </div>
                       )}
 
+                      {/* Pipeline Step Trace */}
+                      {msg.pipelineSteps && msg.pipelineSteps.length > 0 && (
+                        <div className={`flex flex-wrap items-center gap-1.5 text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          {msg.pipelineSteps.map((step, idx) => (
+                            <React.Fragment key={idx}>
+                              <span className="inline-flex items-center gap-1">
+                                <CheckCircle2 className={`w-3 h-3 ${msg.contextFound ? 'text-emerald-400' : 'text-amber-400'}`} />
+                                <span>{step}</span>
+                              </span>
+                              {idx < msg.pipelineSteps!.length - 1 && <span className="opacity-50">→</span>}
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      )}
+
                       {/* Formatted Assistant Answer with Markdown Rendering */}
                       <div
                         className="rag-markdown"
                         dangerouslySetInnerHTML={{ __html: renderFormattedMarkdown(msg.text) }}
                       />
+
+                      {msg.needsSetup && (
+                        <div className="pt-2 border-t border-slate-800/30 flex flex-wrap gap-2">
+                          {isAdmin ? (
+                            <button
+                              onClick={() => {
+                                setGhDraft(githubConfig);
+                                setGithubTestResult(null);
+                                setShowGithubModal(true);
+                              }}
+                              className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-600 hover:bg-sky-500 text-white flex items-center gap-1.5">
+                              <Globe className="w-3 h-3" />
+                              <span>Configure Backend Server URL</span>
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                setLoginError(null);
+                                setShowLoginModal(true);
+                              }}
+                              className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5">
+                              <Lock className="w-3 h-3" />
+                              <span>Admin Login to Configure Backend Server</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               ))}
 
               {isAiThinking && (
-                <div className={`self-start border rounded-2xl p-4 text-xs flex items-center gap-2 ${isDark ? 'bg-slate-950 border-slate-800 text-slate-400' : 'bg-white border-slate-200 text-slate-600 shadow-xs'}`}>
-                  <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin" />
-                  <span>Searching vector database &amp; generating answer...</span>
+                <div className={`self-start max-w-xl border rounded-2xl p-4 text-xs space-y-2 ${isDark ? 'bg-slate-950 border-slate-800 text-slate-300' : 'bg-white border-slate-200 text-slate-700 shadow-xs'}`}>
+                  {thinkingSteps.length > 0 ? (
+                    thinkingSteps.map((step, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        {step.state === 'active' ? (
+                          <RefreshCw className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                        ) : step.state === 'done' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        )}
+                        <span className={step.state === 'active' ? 'font-medium' : 'opacity-80'}>
+                          {step.label}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin" />
+                      <span>Searching into vector database &amp; answering with the help of LLM...</span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2629,125 +2570,6 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
         </div>
       )}
 
-      {/* AI Key Configuration Modal */}
-      {isAdmin && showKeyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-          <div className={`w-full max-w-lg rounded-2xl border p-6 shadow-2xl flex flex-col gap-4 ${isDark ? 'bg-slate-900 border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'}`}>
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800/20">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-indigo-600/10 text-indigo-500 flex items-center justify-center font-bold">
-                  <Key className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm">Gemini API Key Settings</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Enable real-time dynamic AI generation for any question</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setShowKeyModal(false)}
-                className="text-slate-400 hover:text-slate-200 text-sm font-semibold p-1">
-                ✕
-              </button>
-            </div>
-
-            <div className="text-xs text-slate-500 dark:text-slate-400 space-y-2">
-              <p>
-                When vector search finds no matching documents, the pipeline routes your question directly to the Gemini LLM.
-              </p>
-              <p>
-                If your environment key is blocked or restricted by Google Cloud, you can enter an active key here. It will be stored locally in your browser.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <label className="text-xs font-semibold text-slate-300">
-                Gemini API Key
-              </label>
-              <input
-                type="password"
-                placeholder="AIzaSy... or AQ..."
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
-                className={`w-full px-3 py-2 text-xs font-mono rounded-xl border focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
-                  isDark ? 'bg-slate-950 border-slate-800 text-white' : 'bg-slate-50 border-slate-300 text-slate-900'
-                }`}
-              />
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>Get a free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline">Google AI Studio</a></span>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={handleTestKey}
-                    disabled={testingKey}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-500/30 flex items-center gap-1 disabled:opacity-50">
-                    <Sparkles className="w-3 h-3" />
-                    <span>{testingKey ? 'Validating...' : 'Test Key'}</span>
-                  </button>
-                  {customApiKey && (
-                    <button
-                      onClick={() => {
-                        localStorage.removeItem('gemini_custom_key');
-                        setCustomApiKey('');
-                        setKeyInput('');
-                        setTestResult(null);
-                      }}
-                      className="text-red-400 hover:text-red-300">
-                      Clear Key
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {testResult && (
-                <div className={`p-3 rounded-xl border text-xs leading-relaxed ${
-                  testResult.success
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-red-500/10 border-red-500/30 text-red-300'
-                }`}>
-                  <div className="font-semibold flex items-center gap-1.5 mb-1">
-                    {testResult.success ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <AlertCircle className="w-4 h-4 text-red-400" />}
-                    <span>{testResult.success ? 'Authentication Succeeded' : 'Key Validation Failed'}</span>
-                  </div>
-                  <p>{testResult.message}</p>
-                  {!testResult.success && (
-                    <div className="mt-2 pt-2 border-t border-red-500/20 text-[11px] text-slate-300 space-y-1">
-                      <p className="font-semibold text-red-200">How to resolve 401 ACCESS_TOKEN_TYPE_UNSUPPORTED / API_KEY_SERVICE_BLOCKED:</p>
-                      <ol className="list-decimal list-inside space-y-0.5 text-slate-300">
-                        <li>Visit <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-400 underline">aistudio.google.com/apikey</a></li>
-                        <li>Click <strong>"Create API key"</strong> and choose <strong>"Create in new project"</strong></li>
-                        <li>Paste that newly generated key here and click <strong>Test Key</strong></li>
-                      </ol>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800/20">
-              <button
-                onClick={() => setShowKeyModal(false)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-medium ${isDark ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  const trimmed = keyInput.trim();
-                  if (trimmed) {
-                    localStorage.setItem('gemini_custom_key', trimmed);
-                    setCustomApiKey(trimmed);
-                  } else {
-                    localStorage.removeItem('gemini_custom_key');
-                    setCustomApiKey('');
-                  }
-                  setShowKeyModal(false);
-                }}
-                className="px-4 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-500 shadow-md shadow-indigo-600/20">
-                Save Key
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* GitHub Global Store Configuration Modal */}
       {isAdmin && showGithubModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
@@ -3026,7 +2848,7 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
                 <div>
                   <h3 className="font-bold text-sm">Admin Login</h3>
                   <p className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                    Sign in to access Upload, GitHub Sync, AI Key &amp; Code Explorer
+                    Sign in to access Upload, GitHub Sync &amp; Code Explorer
                   </p>
                 </div>
               </div>

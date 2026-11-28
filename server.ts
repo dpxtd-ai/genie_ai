@@ -1,4 +1,4 @@
-import express, { Request, Response, NextFunction } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
@@ -14,7 +14,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
 
@@ -623,25 +623,48 @@ function generateDeterministicVector(text: string, dimensions = 768): number[] {
 
 loadVectorStoreFromFile();
 
+let embeddingDisabledKeyHash = '';
+
+function isKeyAuthError(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  const status = err?.status || err?.code;
+  return (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    msg.includes('API_KEY_SERVICE_BLOCKED') ||
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED')
+  );
+}
+
 // Generate real embedding using Gemini or deterministic fallback
 async function getEmbedding(text: string): Promise<number[]> {
   const { ai, apiKey } = getAiClient();
   if (ai && apiKey) {
-    try {
-      const response = await ai.models.embedContent({
-        model: 'gemini-embedding-2',
-        contents: text,
-      });
-      const anyResp = response as any;
-      const values: number[] | undefined = anyResp.embedding?.values || anyResp.embeddings?.[0]?.values;
-      if (values && values.length > 0) {
-        let sumSq = 0;
-        for (const v of values) sumSq += v * v;
-        const norm = Math.sqrt(sumSq) || 1;
-        return values.map((v: number) => v / norm);
+    const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex');
+    if (embeddingDisabledKeyHash !== keyHash) {
+      try {
+        const response = await ai.models.embedContent({
+          model: 'gemini-embedding-2',
+          contents: text,
+        });
+        const anyResp = response as any;
+        const values: number[] | undefined = anyResp.embedding?.values || anyResp.embeddings?.[0]?.values;
+        if (values && values.length > 0) {
+          let sumSq = 0;
+          for (const v of values) sumSq += v * v;
+          const norm = Math.sqrt(sumSq) || 1;
+          return values.map((v: number) => v / norm);
+        }
+      } catch (err: any) {
+        if (isKeyAuthError(err)) {
+          embeddingDisabledKeyHash = keyHash;
+          console.log('Gemini embeddings unavailable for current GEMINI_API_KEY (using deterministic 768-d vectors).');
+        } else {
+          console.log('Gemini embedding fallback active:', err?.message || 'request failed');
+        }
       }
-    } catch (err) {
-      console.warn('Gemini embedding API call failed, using deterministic embedding fallback:', err);
     }
   }
   return generateDeterministicVector(text, 768);
@@ -957,9 +980,7 @@ app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
 // Multi-model fallback chain to handle rate limits and availability gracefully
 const CANDIDATE_LLM_MODELS = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite'
+  'gemini-3.1-flash-lite'
 ];
 
 function synthesizeReadableAnswerFromChunks(
@@ -1049,7 +1070,9 @@ async function callGeminiWithFallback(
     } catch (err: any) {
       const errorMsg = err?.message || String(err);
       errors.push(`${model} (${err?.status || err?.code || 'error'}): ${errorMsg}`);
-      console.warn(`Model ${model} unavailable (${err?.status || err?.code || 'error'}), trying next model...`);
+      if (isKeyAuthError(err)) {
+        break;
+      }
     }
   }
   lastLlmErrorDetails = errors.length > 0 ? errors[0] : 'All candidate Gemini models failed to respond.';

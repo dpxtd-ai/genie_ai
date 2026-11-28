@@ -1424,6 +1424,21 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
           };
           setChatMessages((prev) => [...prev, assistantMsg]);
           return;
+        } else if (res && (res.headers.get('content-type') || '').includes('application/json')) {
+          const errJson = await res.json().catch(() => ({}));
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: (Date.now() + 1).toString(),
+              sender: 'assistant',
+              text: `### Server API Error (HTTP ${res!.status})\n\nThe backend server responded with an error while processing **"${questionText}"**:\n\n* **Details:** ${errJson.error || res!.statusText || 'Unexpected server error'}`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              contextFound: false,
+              executionMode: 'DirectLlmFallback',
+              pipelineSteps: ['Reached backend server', `Server returned HTTP ${res!.status}`]
+            }
+          ]);
+          return;
         }
       } catch {
         // Backend server not reachable (e.g. static hosting without Backend Server URL configured)
@@ -2210,7 +2225,7 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
                 <div className={`p-3.5 rounded-xl border ${isDark ? 'bg-slate-950/80 border-slate-800/80' : 'bg-slate-50 border-slate-200'}`}>
                   <div className="font-bold text-indigo-500 mb-1">4. 768-D Embeddings</div>
                   <p className={isDark ? 'text-slate-400' : 'text-slate-600'}>
-                    L2-normalized dense embeddings via gemini-embedding-2-preview for fast dot products.
+                    L2-normalized dense embeddings via gemini-embedding-2 for fast dot products.
                   </p>
                 </div>
 

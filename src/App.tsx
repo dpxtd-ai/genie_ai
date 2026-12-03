@@ -56,6 +56,28 @@ import {
   buildApiUrl,
   synthesizeReadableAnswerFromChunks
 } from './githubStore';
+import {
+  testFirestoreConnection,
+  subscribeFirebaseAuth,
+  signInFirebaseAdminWithGoogle,
+  signOutFirebaseUser,
+  isVerifiedFirebaseAdminUser,
+  fetchVectorStoreFromFirestore,
+  subscribeVectorStoreRealtime,
+  saveDocumentWithChunksToFirestore,
+  seedManyDocumentsToFirestore,
+  deleteDocumentFromFirestore,
+  clearAllFromFirestore,
+  lookupQaCacheInFirestore,
+  saveQaCacheToFirestore,
+  generateDeterministicVector768,
+  cosineSimilarityVectors,
+  normalizeQuestionKey,
+  formatQuotaErrorIfApplicable,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  type FirebaseQaCacheEntry,
+  type FirebaseAppStub
+} from './firebaseRagStore';
 
 // Configure marked for GitHub-Flavored Markdown
 marked.setOptions({
@@ -112,6 +134,7 @@ interface StoredDoc {
   createdAt: string;
   chunksCount: number;
   syncedToGithub?: boolean;
+  syncedToFirebase?: boolean;
 }
 
 interface CodeFileItem {
@@ -129,6 +152,7 @@ interface ClientChunk {
   chunkIndex: number;
   content: string;
   department: string;
+  embedding?: number[];
 }
 
 // Levenshtein distance for fuzzy matching typos (e.g. "refleaction" vs "reflection")
@@ -378,14 +402,145 @@ export default function App() {
   const [githubTestResult, setGithubTestResult] = useState<{ ok: boolean; canPush: boolean; message: string } | null>(null);
   const [isSyncingGithub, setIsSyncingGithub] = useState(false);
   const [serverGithubConfigured, setServerGithubConfigured] = useState(false);
-  const [globalSourceLabel, setGlobalSourceLabel] = useState<'github-live' | 'static-bundle' | 'server' | 'local'>('local');
+  const [globalSourceLabel, setGlobalSourceLabel] = useState<'firebase-live' | 'github-live' | 'static-bundle' | 'server' | 'local'>('firebase-live');
   const [forceDeleteModal, setForceDeleteModal] = useState<{ mode: 'single'; doc: StoredDoc } | { mode: 'all' } | null>(null);
   const [forceDeleteConfirmText, setForceDeleteConfirmText] = useState('');
   const [isForceDeleting, setIsForceDeleting] = useState(false);
 
+  // Firebase Vector DB, Q&A Stub Cache & Google Auth State
+  const [firebaseUser, setFirebaseUser] = useState<{ uid: string; email: string | null; emailVerified: boolean } | null>(null);
+  const [firebaseOnline, setFirebaseOnline] = useState(true);
+  const [firebaseQaCache, setFirebaseQaCache] = useState<FirebaseQaCacheEntry[]>([]);
+  const [firebaseStub, setFirebaseStub] = useState<FirebaseAppStub | null>(null);
+  const [isSyncingFirebase, setIsSyncingFirebase] = useState(false);
+  const hasFirebaseDocsRef = useRef(false);
+  const seededOnLoginRef = useRef(false);
+  const isFirebaseAdmin = Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      (firebaseUser.email || '').toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  );
+
   useEffect(() => {
+    testFirestoreConnection().then((res) => {
+      setFirebaseOnline(res.online);
+    });
     fetchDocuments();
   }, []);
+
+  useEffect(() => {
+    const unsubAuth = subscribeFirebaseAuth(async (user) => {
+      if (user) {
+        setFirebaseUser({
+          uid: user.uid,
+          email: user.email,
+          emailVerified: user.emailVerified
+        });
+
+        if (isVerifiedFirebaseAdminUser(user)) {
+          try {
+            const idToken = await user.getIdToken();
+            const res = await fetch(buildApiUrl('/api/auth/firebase-login', githubConfig), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken })
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.token) {
+                setAdminToken(data.token);
+                setAdminUsername(data.username || user.email || BOOTSTRAPPED_ADMIN_EMAIL);
+                fetchCodeFiles(data.token);
+              }
+            } else if (!adminToken) {
+              setAdminToken(`firebase-session:${user.uid}`);
+              setAdminUsername(user.email || BOOTSTRAPPED_ADMIN_EMAIL);
+            }
+          } catch {
+            if (!adminToken) {
+              setAdminToken(`firebase-session:${user.uid}`);
+              setAdminUsername(user.email || BOOTSTRAPPED_ADMIN_EMAIL);
+            }
+          }
+
+          if (!seededOnLoginRef.current) {
+            seededOnLoginRef.current = true;
+            try {
+              const fb = await fetchVectorStoreFromFirestore(true);
+              if (fb.documents.length === 0) {
+                const loaded = await fetchDocuments();
+                if (loaded.docs.length > 0 && loaded.chunks.length > 0) {
+                  await seedManyDocumentsToFirestore(loaded.docs, loaded.chunks, user.uid);
+                }
+              }
+            } catch (err) {
+              console.warn('Auto-seed check skipped:', err);
+            }
+          }
+        }
+      } else {
+        seededOnLoginRef.current = false;
+        setFirebaseUser(null);
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
+  useEffect(() => {
+    const unsubRealtime = subscribeVectorStoreRealtime(isFirebaseAdmin, {
+      onDocs: (fbDocs) => {
+        if (fbDocs.length > 0) {
+          hasFirebaseDocsRef.current = true;
+          const mappedDocs: StoredDoc[] = fbDocs.map((d) => ({
+            id: d.id,
+            title: d.title,
+            fileName: d.fileName,
+            department: d.department || 'General',
+            characterCount: d.characterCount || 0,
+            estimatedTokens: d.estimatedTokens || 0,
+            createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+            chunksCount: d.chunksCount || 0,
+            syncedToGithub: false,
+            syncedToFirebase: true
+          }));
+          setDocuments((prev) => {
+            const pendingLocal = prev.filter((p) => p.syncedToFirebase === false && !mappedDocs.some((m) => m.id === p.id));
+            return [...pendingLocal, ...mappedDocs];
+          });
+          setGlobalSourceLabel('firebase-live');
+        } else if (hasFirebaseDocsRef.current) {
+          hasFirebaseDocsRef.current = false;
+          setDocuments([]);
+          setClientChunks([]);
+        }
+      },
+      onChunks: (fbChunks) => {
+        if (fbChunks.length > 0) {
+          const mappedChunks: ClientChunk[] = fbChunks.map((c) => ({
+            id: c.id,
+            docId: c.docId,
+            title: c.title,
+            chunkIndex: c.chunkIndex,
+            content: c.content,
+            department: c.department || 'General',
+            embedding: Array.isArray(c.embedding) ? c.embedding : undefined
+          }));
+          setClientChunks((prev) => {
+            const fbIds = new Set(mappedChunks.map((m) => m.id));
+            const localExtras = prev.filter((p) => !fbIds.has(p.id) && p.docId.startsWith('client-doc-'));
+            return [...localExtras, ...mappedChunks];
+          });
+        }
+      },
+      onQaCache: (entries) => {
+        setFirebaseQaCache(entries);
+      },
+      onStub: (stub) => {
+        setFirebaseStub(stub);
+      }
+    });
+    return () => unsubRealtime();
+  }, [isFirebaseAdmin]);
 
   useEffect(() => {
     const maybeAutoRefresh = () => {
@@ -399,7 +554,7 @@ export default function App() {
       window.removeEventListener('focus', maybeAutoRefresh);
       document.removeEventListener('visibilitychange', maybeAutoRefresh);
     };
-  }, [githubConfig]);
+  }, [githubConfig, isFirebaseAdmin]);
 
   useEffect(() => {
     if ((activeOption === 'upload' || activeOption === 'chat') && Date.now() - lastSyncAtRef.current >= 30_000) {
@@ -432,7 +587,48 @@ export default function App() {
     let fetchedRemote = false;
     let detectedServerGithub = serverGithubConfigured;
 
-    // 1. Try full-stack backend global store first (when Node server or Backend URL is configured)
+    // 1. Primary Shared Store: Firebase Firestore Vector DB + Q&A Stubs
+    try {
+      const fbStore = await fetchVectorStoreFromFirestore(isFirebaseAdmin);
+      setFirebaseQaCache(fbStore.qaCache);
+      setFirebaseStub(fbStore.appStub);
+      setFirebaseOnline(true);
+
+      if (fbStore.documents.length > 0) {
+        hasFirebaseDocsRef.current = true;
+        remoteDocs = fbStore.documents.map((d) => ({
+          id: d.id,
+          title: d.title,
+          fileName: d.fileName,
+          department: d.department || 'General',
+          characterCount: d.characterCount || 0,
+          estimatedTokens: d.estimatedTokens || 0,
+          createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+          chunksCount: d.chunksCount || 0,
+          syncedToGithub: false,
+          syncedToFirebase: true
+        }));
+        remoteChunks = fbStore.chunks.map((c) => ({
+          id: c.id,
+          docId: c.docId,
+          title: c.title,
+          chunkIndex: c.chunkIndex,
+          content: c.content,
+          department: c.department || 'General',
+          embedding: Array.isArray(c.embedding) ? c.embedding : undefined
+        }));
+        fetchedRemote = true;
+        setGlobalSourceLabel('firebase-live');
+      }
+    } catch (fbErr) {
+      const quotaMsg = formatQuotaErrorIfApplicable(fbErr);
+      if (quotaMsg) {
+        setUploadMessage({ text: quotaMsg, variant: 'warning' });
+      }
+      console.warn('Firestore fetch fallback triggered:', fbErr);
+    }
+
+    // 2. Check full-stack backend global store (for server config & seed fallback when Firestore is empty)
     try {
       const res = await fetch(buildApiUrl(`/api/global-store?t=${Date.now()}`, activeGhConfig), { cache: 'no-store' });
       if (res.ok) {
@@ -453,8 +649,8 @@ export default function App() {
           setGithubConfig(syncedCfg);
           saveGithubSyncConfig(syncedCfg);
         }
-        if (Array.isArray(data.documents) && Array.isArray(data.chunks)) {
-          remoteDocs = data.documents.map((d: any) => normalizeDoc(d, true));
+        if (remoteDocs.length === 0 && Array.isArray(data.documents) && Array.isArray(data.chunks)) {
+          remoteDocs = data.documents.map((d: any) => ({ ...normalizeDoc(d, true), syncedToFirebase: false }));
           remoteChunks = data.chunks.map(normalizeChunk);
           fetchedRemote = true;
           setGlobalSourceLabel(data.githubLiveReachable ? 'github-live' : 'server');
@@ -464,13 +660,13 @@ export default function App() {
       // Static hosting / GitHub Pages
     }
 
-    // 2. Fetch live global store from GitHub (raw/API) or static bundled ./global_vector_store.json
+    // 3. Fetch live global store from GitHub (raw/API) or static bundled ./global_vector_store.json if still empty
     if (!fetchedRemote || remoteDocs.length === 0) {
       const ghRes = await fetchGlobalStoreFromGithubOrStatic(activeGhConfig);
       if (ghRes) {
         const remoteDocIds = new Set(remoteDocs.map(d => d.id));
         for (const d of ghRes.store.documents) {
-          if (!remoteDocIds.has(d.id)) remoteDocs.push(normalizeDoc(d, true));
+          if (!remoteDocIds.has(d.id)) remoteDocs.push({ ...normalizeDoc(d, true), syncedToFirebase: false });
         }
         const remoteChunkIds = new Set(remoteChunks.map(c => c.id));
         for (const c of ghRes.store.chunks) {
@@ -481,7 +677,7 @@ export default function App() {
       }
     }
 
-    // 3. Preserve local unsynced documents from localStorage (never drop pending local uploads!)
+    // 4. Preserve local unsynced documents from localStorage
     let localDocs: StoredDoc[] = [];
     let localChunks: ClientChunk[] = [];
     try {
@@ -499,13 +695,12 @@ export default function App() {
       console.warn('Error reading from localStorage:', err);
     }
 
-    // Merge remote global store + local pending docs (if remote fetch failed, keep ALL local docs!)
     const mergedDocsMap = new Map<string, StoredDoc>();
     for (const d of remoteDocs) {
-      mergedDocsMap.set(d.id, { ...d, syncedToGithub: true });
+      mergedDocsMap.set(d.id, d);
     }
     for (const d of localDocs) {
-      if (!fetchedRemote || d.syncedToGithub === false) {
+      if (!fetchedRemote || (d.syncedToFirebase === false && d.syncedToGithub === false)) {
         if (!mergedDocsMap.has(d.id)) {
           mergedDocsMap.set(d.id, d);
         }
@@ -786,6 +981,82 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     setIsLoggingIn(false);
   };
 
+  const handleFirebaseGoogleLogin = async () => {
+    setIsLoggingIn(true);
+    setLoginError(null);
+    try {
+      const user = await signInFirebaseAdminWithGoogle();
+      setFirebaseUser({
+        uid: user.uid,
+        email: user.email,
+        emailVerified: user.emailVerified
+      });
+
+      let issuedToken = `firebase-session:${user.uid}`;
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch(buildApiUrl('/api/auth/firebase-login', githubConfig), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.token) issuedToken = data.token;
+        }
+      } catch {
+        // Offline/static fallback keeps Firebase Google session active
+      }
+
+      setAdminToken(issuedToken);
+      setAdminUsername(user.email || BOOTSTRAPPED_ADMIN_EMAIL);
+      setShowLoginModal(false);
+      setLoginPassword('');
+      setLoginError(null);
+      fetchCodeFiles(issuedToken);
+
+      // Seed Firebase Firestore if empty
+      try {
+        const fb = await fetchVectorStoreFromFirestore(true);
+        if (fb.documents.length === 0 && documents.length > 0 && clientChunks.length > 0) {
+          await seedManyDocumentsToFirestore(documents, clientChunks, user.uid);
+        }
+        await fetchDocuments();
+      } catch (seedErr) {
+        console.warn('Firestore initial seed warning:', seedErr);
+      }
+    } catch (err: any) {
+      setLoginError(err?.message || 'Google Admin sign-in failed.');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handlePushAllToFirebase = async () => {
+    if (!firebaseUser || !isFirebaseAdmin) {
+      setShowLoginModal(true);
+      return;
+    }
+    setIsSyncingFirebase(true);
+    setUploadMessage(null);
+    try {
+      const result = await seedManyDocumentsToFirestore(documents, clientChunks, firebaseUser.uid);
+      await fetchDocuments();
+      setUploadMessage({
+        text: `Synced ${result.seededDocs} document(s) to Firebase Firestore Vector DB (corpus ${result.corpusVersion}). Every user now shares the same vector store & Q&A cache.`,
+        variant: 'success'
+      });
+    } catch (err: any) {
+      const quotaMsg = formatQuotaErrorIfApplicable(err);
+      setUploadMessage({
+        text: quotaMsg || `Firebase sync failed: ${err?.message || String(err)}`,
+        variant: 'error'
+      });
+    } finally {
+      setIsSyncingFirebase(false);
+    }
+  };
+
   const handleAdminLogout = async () => {
     const currentToken = adminToken;
     setAdminToken('');
@@ -797,7 +1068,15 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     setShowCodeModal(false);
     setForceDeleteModal(null);
 
-    if (currentToken && !currentToken.startsWith('static-session:')) {
+    if (firebaseUser) {
+      try {
+        await signOutFirebaseUser();
+      } catch {
+        // Ignore sign-out errors
+      }
+    }
+
+    if (currentToken && !currentToken.startsWith('static-session:') && !currentToken.startsWith('firebase-session:')) {
       try {
         await fetch(buildApiUrl('/api/auth/logout', githubConfig), {
           method: 'POST',
@@ -849,7 +1128,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     URL.revokeObjectURL(url);
   };
 
-  // Option 1: File Upload Handler
+  // Option 1: File Upload Handler (saves to Firebase Vector DB + Server + optional GitHub)
   const handleFileUpload = async (file: File) => {
     if (!isAdmin) return;
     setIsUploading(true);
@@ -876,12 +1155,26 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
           if (res.ok) {
             const data = await res.json();
+            let savedToFirebase = false;
+            let firebaseNote = '';
+            if (isFirebaseAdmin && firebaseUser && data.document && Array.isArray(data.chunks)) {
+              try {
+                const fbRes = await saveDocumentWithChunksToFirestore(
+                  data.document,
+                  data.chunks,
+                  firebaseUser.uid
+                );
+                savedToFirebase = true;
+                firebaseNote = ` Stored permanently in Firebase Vector DB (corpus ${fbRes.corpusVersion}).`;
+              } catch (fbErr: any) {
+                firebaseNote = ` Firebase write skipped (${fbErr?.message || 'error'}).`;
+              }
+            } else {
+              firebaseNote = ' Sign in with Google Admin to store permanently in Firebase Vector DB.';
+            }
+
             let syncedGlobally = Boolean(data.githubSync?.synced);
-            let syncMsg = '';
-            let syncWarn = false;
-            if (syncedGlobally) {
-              syncMsg = ' Synced globally to GitHub repository for all users & browsers.';
-            } else if (githubConfig.token) {
+            if (!syncedGlobally && githubConfig.token) {
               try {
                 const gsRes = await fetch(buildApiUrl('/api/global-store', githubConfig));
                 if (gsRes.ok) {
@@ -890,29 +1183,25 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
                   const chunksOnly = (gsData.chunks || []).filter((c: any) => (c.docId || c.documentId) === data.documentId).map(normalizeChunk);
                   await mergeDocumentsIntoGithub(githubConfig, docOnly, chunksOnly, `chore(vector-store): upload chunks for ${file.name}`);
                   syncedGlobally = true;
-                  syncMsg = ' Synced globally to GitHub repository for all users & browsers.';
                 }
-              } catch (ghErr: any) {
-                syncWarn = true;
-                syncMsg = ` Saved on server, but GitHub global sync failed: ${ghErr.message}`;
+              } catch {
+                // Non-blocking GitHub mirror
               }
-            } else {
-              syncWarn = true;
-              syncMsg = ' Saved on server only. Configure GitHub Sync to share across all browsers.';
             }
+
             setUploadMessage({
-              text: `Ingested "${file.name}" (${data.chunksCreated} vector chunks).${syncMsg}`,
-              variant: syncWarn ? 'warning' : 'success',
-              needsGithubSync: syncWarn
+              text: `Ingested "${file.name}" (${data.chunksCreated} vector chunks).${firebaseNote}`,
+              variant: savedToFirebase ? 'success' : 'warning',
+              needsGithubSync: false
             });
             await fetchDocuments();
             return;
           }
         } catch {
-          // Fall through to in-browser processing for GitHub Pages static hosting
+          // Fall through to in-browser processing
         }
 
-        // In-Browser Client-Side Ingestion Fallback (for static GitHub Pages)
+        // In-Browser Client-Side Ingestion Fallback
         let extractedText = '';
         const ext = file.name.toLowerCase().slice(file.name.lastIndexOf('.'));
 
@@ -936,7 +1225,6 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
           throw new Error('Unable to extract readable text from document.');
         }
 
-        // Create client chunks with 20% overlap
         const clean = extractedText.replace(/\s+/g, ' ').trim();
         const sentences = clean.split(/(?<=[.?!])\s+/);
         const newChunks: ClientChunk[] = [];
@@ -946,13 +1234,15 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
         for (const s of sentences) {
           if ((cur + ' ' + s).length > 600) {
+            const textChunk = cur.trim();
             newChunks.push({
               id: `${docId}-${chunkIndex}`,
               docId,
               title,
               chunkIndex: chunkIndex++,
-              content: cur.trim(),
-              department: 'General'
+              content: textChunk,
+              department: 'General',
+              embedding: generateDeterministicVector768(textChunk, 768)
             });
             const words = cur.split(' ');
             cur = words.slice(-15).join(' ') + ' ' + s;
@@ -962,13 +1252,15 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
         }
 
         if (cur.trim()) {
+          const textChunk = cur.trim();
           newChunks.push({
             id: `${docId}-${chunkIndex}`,
             docId,
             title,
             chunkIndex: chunkIndex++,
-            content: cur.trim(),
-            department: 'General'
+            content: textChunk,
+            department: 'General',
+            embedding: generateDeterministicVector768(textChunk, 768)
           });
         }
 
@@ -981,54 +1273,41 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
           estimatedTokens: Math.ceil(clean.length / 4),
           createdAt: new Date().toISOString(),
           chunksCount: newChunks.length,
-          syncedToGithub: false
+          syncedToGithub: false,
+          syncedToFirebase: false
         };
 
-        // Push globally to GitHub repository if token is configured
-        let syncedGlobal = false;
-        let syncNote = '';
-        if (githubConfig.token) {
+        let savedToFirebase = false;
+        let firebaseErrMsg = '';
+        if (isFirebaseAdmin && firebaseUser) {
           try {
-            const mergedRemote = await mergeDocumentsIntoGithub(
-              githubConfig,
-              [{ ...newDoc, syncedToGithub: true }],
-              newChunks.map(normalizeChunk),
-              `chore(vector-store): upload chunks for ${file.name}`
-            );
-            syncedGlobal = true;
-            setGlobalSourceLabel('github-live');
-            const remoteDocs = mergedRemote.documents.map(d => normalizeDoc(d, true));
-            const remoteChunks = mergedRemote.chunks.map(normalizeChunk);
-            setDocuments(remoteDocs);
-            setClientChunks(remoteChunks);
-            localStorage.setItem('genie_stored_documents', JSON.stringify(remoteDocs));
-            localStorage.setItem('genie_stored_chunks', JSON.stringify(remoteChunks));
-          } catch (ghErr: any) {
-            syncNote = ` GitHub global sync failed (${ghErr.message}). Saved locally—click "Push to GitHub" to retry.`;
+            const fbRes = await saveDocumentWithChunksToFirestore(newDoc, newChunks, firebaseUser.uid);
+            savedToFirebase = true;
+            newDoc.syncedToFirebase = true;
+            setGlobalSourceLabel('firebase-live');
+            firebaseErrMsg = ` Stored permanently in Firebase Vector DB (corpus ${fbRes.corpusVersion}).`;
+          } catch (fbErr: any) {
+            firebaseErrMsg = ` Firebase upload failed: ${fbErr?.message || String(fbErr)}`;
           }
         }
 
-        if (!syncedGlobal) {
-          const updatedChunks = [...newChunks, ...clientChunks];
-          const updatedDocs = [newDoc, ...documents];
-          setClientChunks(updatedChunks);
-          setDocuments(updatedDocs);
-          try {
-            localStorage.setItem('genie_stored_chunks', JSON.stringify(updatedChunks));
-            localStorage.setItem('genie_stored_documents', JSON.stringify(updatedDocs));
-          } catch (e) {
-            console.warn('LocalStorage save error:', e);
-          }
+        const updatedChunks = [...newChunks, ...clientChunks];
+        const updatedDocs = [newDoc, ...documents];
+        setClientChunks(updatedChunks);
+        setDocuments(updatedDocs);
+        try {
+          localStorage.setItem('genie_stored_chunks', JSON.stringify(updatedChunks));
+          localStorage.setItem('genie_stored_documents', JSON.stringify(updatedDocs));
+        } catch (e) {
+          console.warn('LocalStorage save error:', e);
         }
 
         setUploadMessage({
-          text: syncedGlobal
-            ? `Uploaded "${file.name}" (${newChunks.length} chunks) and committed permanently to GitHub (${githubConfig.owner}/${githubConfig.repo}/${githubConfig.filePath}). Accessible globally on all browsers & devices until force-deleted!`
-            : syncNote
-            ? `Saved "${file.name}" (${newChunks.length} chunks) in this browser only.${syncNote}`
-            : `Saved "${file.name}" (${newChunks.length} chunks) in this browser ONLY (Local Pending Sync). Other browsers will NOT see it until you configure a GitHub Write Token or Backend Server URL in "GitHub Sync".`,
-          variant: syncedGlobal ? 'success' : 'warning',
-          needsGithubSync: !syncedGlobal
+          text: savedToFirebase
+            ? `Uploaded "${file.name}" (${newChunks.length} chunks).${firebaseErrMsg}`
+            : `Saved "${file.name}" (${newChunks.length} chunks) locally.${firebaseErrMsg || ' Sign in with Google Admin to sync to Firebase Vector DB.'}`,
+          variant: savedToFirebase ? 'success' : 'warning',
+          needsGithubSync: false
         });
       } catch (err: any) {
         setUploadMessage({ text: err.message || 'Error processing file', variant: 'error' });
@@ -1194,6 +1473,18 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     try {
       if (forceDeleteModal.mode === 'single') {
         const targetId = forceDeleteModal.doc.id;
+        let firebaseDeleted = false;
+        let firebaseNote = '';
+        if (isFirebaseAdmin && firebaseUser) {
+          try {
+            await deleteDocumentFromFirestore(targetId, firebaseUser.uid);
+            firebaseDeleted = true;
+            firebaseNote = ' Removed from Firebase Vector DB.';
+          } catch (fbErr: any) {
+            firebaseNote = ` Firebase delete note: ${fbErr?.message || String(fbErr)}.`;
+          }
+        }
+
         let serverDeletedOnGithub = false;
         try {
           const delRes = await fetch(buildApiUrl(`/api/documents/${encodeURIComponent(targetId)}`, githubConfig), {
@@ -1208,17 +1499,17 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
           // Ignore on static hosting
         }
 
-        let ghNotice = serverDeletedOnGithub ? ' Permanently removed from GitHub global store.' : '';
-        if (!serverDeletedOnGithub && githubConfig.token && forceDeleteModal.doc.syncedToGithub !== false) {
+        let ghNotice = serverDeletedOnGithub ? ' Removed from GitHub global store.' : '';
+        if (!serverDeletedOnGithub && githubConfig.token && forceDeleteModal.doc.syncedToGithub) {
           try {
             await forceDeleteFromGithub(
               githubConfig,
               [targetId],
               `chore(vector-store): force delete ${forceDeleteModal.doc.fileName}`
             );
-            ghNotice = ' Permanently removed from GitHub global store.';
+            ghNotice = ' Removed from GitHub global store.';
           } catch (ghErr: any) {
-            ghNotice = ` Note: GitHub remote deletion failed (${ghErr.message}).`;
+            ghNotice = ` Note: GitHub deletion failed (${ghErr.message}).`;
           }
         }
 
@@ -1232,10 +1523,21 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
         } catch {}
 
         setUploadMessage({
-          text: `Force-deleted "${forceDeleteModal.doc.fileName}".${ghNotice}`,
-          variant: 'success'
+          text: `Force-deleted "${forceDeleteModal.doc.fileName}".${firebaseNote}${ghNotice}`,
+          variant: firebaseDeleted || !isFirebaseAdmin ? 'success' : 'warning'
         });
       } else {
+        let firebaseNote = '';
+        if (isFirebaseAdmin && firebaseUser) {
+          try {
+            await clearAllFromFirestore(firebaseUser.uid);
+            hasFirebaseDocsRef.current = false;
+            firebaseNote = ' Cleared Firebase Vector DB & Q&A cache.';
+          } catch (fbErr: any) {
+            firebaseNote = ` Firebase clear note: ${fbErr?.message || String(fbErr)}.`;
+          }
+        }
+
         let serverClearedOnGithub = false;
         try {
           const clearRes = await fetch(buildApiUrl('/api/documents/clear-all', githubConfig), {
@@ -1262,12 +1564,13 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
         setDocuments([]);
         setClientChunks([]);
+        setFirebaseQaCache([]);
         try {
           localStorage.removeItem('genie_stored_documents');
           localStorage.removeItem('genie_stored_chunks');
         } catch {}
         setUploadMessage({
-          text: `Force-deleted all documents and vector chunks.${ghNotice}`,
+          text: `Force-deleted all documents and vector chunks.${firebaseNote}${ghNotice}`,
           variant: 'success'
         });
       }
@@ -1325,7 +1628,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     e.target.value = '';
   };
 
-  // Option 2: AI Chat Query Execution
+  // Option 2: AI Chat Query Execution (Firebase Vector DB + Q&A Stub Cache FIRST -> Server LLM fallback)
   const handleSendChat = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!userInput.trim() || isAiThinking) return;
@@ -1342,109 +1645,50 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
     setChatMessages((prev) => [...prev, userMsg]);
     setIsAiThinking(true);
-    setThinkingSteps([{ label: 'Searching into vector knowledge base...', state: 'active' }]);
+    setThinkingSteps([{ label: 'Searching Firebase Vector DB & Q&A cache...', state: 'active' }]);
 
     try {
-      // Step 1: Call server-side vector DB + Gemini LLM endpoint
-      try {
-        const payloadBody = JSON.stringify({
-          question: questionText,
-          minSimilarityScore: 0.50,
-          topK: 4,
-          userRoles: ['Public', 'InternalEmployee', 'ConfidentialAdmin']
-        });
-        const primaryUrl = buildApiUrl('/api/rag/query', githubConfig);
-        let res: Response | null = null;
-        try {
-          res = await fetch(primaryUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: payloadBody,
-            signal: AbortSignal.timeout(20000)
-          });
-        } catch {
-          res = null;
-        }
-        if ((!res || !res.ok) && primaryUrl !== '/api/rag/query') {
-          try {
-            res = await fetch('/api/rag/query', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: payloadBody,
-              signal: AbortSignal.timeout(20000)
-            });
-          } catch {
-            res = null;
-          }
-        }
+      const normalizedQ = normalizeQuestionKey(questionText);
+      const activeCorpusVersion = firebaseStub?.corpusVersion || (documents.length > 0 ? `v_corpus_${documents.length}` : 'v_default');
 
-        if (res && res.ok) {
-          const data = await res.json();
-          let finalAnswer = typeof data.answer === 'string' ? data.answer : '';
-          const sourceChunks = Array.isArray(data.sources) ? data.sources : [];
-          let usedLlm = false;
+      // Step 1: Check Firebase canonical Q&A stub cache first so every user receives consistent answers
+      let cachedHit: FirebaseQaCacheEntry | null =
+        firebaseQaCache.find(
+          (entry) =>
+            entry.corpusVersion === activeCorpusVersion &&
+            (entry.normalizedQuestion === normalizedQ || normalizeQuestionKey(entry.question) === normalizedQ)
+        ) || null;
 
-          if (data.contextFound) {
-            setThinkingSteps([
-              { label: `Searched vector store — matched ${data.retrievedChunksCount || sourceChunks.length || 1} chunk(s)`, state: 'done' },
-              { label: 'Answering with the help of LLM...', state: 'active' }
-            ]);
-            if (!finalAnswer && sourceChunks.length > 0) {
-              finalAnswer = synthesizeReadableAnswerFromChunks(sourceChunks);
-            }
-            usedLlm = !data.llmError && !finalAnswer.includes('### Key Details from Knowledge Base');
-          } else {
-            setThinkingSteps([
-              { label: 'Searched vector store — no matching context found', state: 'fallback' },
-              { label: 'Routing directly to server LLM to answer...', state: 'active' }
-            ]);
-            usedLlm = !data.llmError && !finalAnswer.startsWith('### AI Generation Notice');
-          }
-
-          const assistantMsg: ChatMessage = {
-            id: (Date.now() + 1).toString(),
-            sender: 'assistant',
-            text: finalAnswer,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            contextFound: Boolean(data.contextFound),
-            retrievedCount: data.retrievedChunksCount,
-            sources: data.sources,
-            citations: data.citations,
-            executionMode: data.executionMode,
-            durationMs: data.metrics?.totalDurationMs,
-            pipelineSteps: data.contextFound
-              ? [
-                  `Searched vector store (matched ${data.retrievedChunksCount || sourceChunks.length || 1} chunk(s))`,
-                  usedLlm ? 'Answered with the help of LLM' : 'Synthesized cited answer from vector chunks'
-                ]
-              : [
-                  'Searched vector store (no context found)',
-                  usedLlm ? 'Answered directly with the help of server LLM' : 'Server LLM returned configuration notice'
-                ]
-          };
-          setChatMessages((prev) => [...prev, assistantMsg]);
-          return;
-        } else if (res && (res.headers.get('content-type') || '').includes('application/json')) {
-          const errJson = await res.json().catch(() => ({}));
-          setChatMessages((prev) => [
-            ...prev,
-            {
-              id: (Date.now() + 1).toString(),
-              sender: 'assistant',
-              text: `### Server API Error (HTTP ${res!.status})\n\nThe backend server responded with an error while processing **"${questionText}"**:\n\n* **Details:** ${errJson.error || res!.statusText || 'Unexpected server error'}`,
-              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-              contextFound: false,
-              executionMode: 'DirectLlmFallback',
-              pipelineSteps: ['Reached backend server', `Server returned HTTP ${res!.status}`]
-            }
-          ]);
-          return;
-        }
-      } catch {
-        // Backend server not reachable (e.g. static hosting without Backend Server URL configured)
+      if (!cachedHit && firebaseOnline) {
+        cachedHit = await lookupQaCacheInFirestore(questionText, activeCorpusVersion);
       }
 
-      // Step 2: Ensure chunks are hydrated before client-side vector search fallback
+      if (cachedHit && cachedHit.answer) {
+        setThinkingSteps([
+          { label: `Matched Firebase Q&A cache (${activeCorpusVersion})`, state: 'done' },
+          { label: 'Returning canonical response...', state: 'done' }
+        ]);
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            sender: 'assistant',
+            text: cachedHit!.answer,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            contextFound: Boolean(cachedHit!.contextFound),
+            retrievedCount: cachedHit!.sources?.length || 0,
+            sources: cachedHit!.sources || [],
+            executionMode: cachedHit!.executionMode,
+            pipelineSteps: [
+              `Matched Firebase Q&A cache (corpus ${activeCorpusVersion})`,
+              cachedHit!.contextFound ? 'Served deterministic Firebase RAG response' : 'Served deterministic Firebase cached LLM response'
+            ]
+          }
+        ]);
+        return;
+      }
+
+      // Step 2: Hydrate vector chunks from Firebase Firestore (or fallback store if empty)
       let activeChunks = clientChunks;
       if (activeChunks.length === 0) {
         try {
@@ -1453,13 +1697,25 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             activeChunks = loaded.chunks;
           }
         } catch {
-          // Proceed with empty chunks -> direct LLM notice
+          // Proceed with empty chunks -> direct LLM fallback
         }
       }
 
-      const scoredChunks = activeChunks.map(chunk => {
-        const { score, matchedWords } = scoreChunkRelevance(questionText, chunk);
-        return { ...chunk, score, matchedWords };
+      // Step 3: Score Firebase Vector DB chunks using both deterministic 768-d cosine similarity & lexical matching
+      const queryVec768 = generateDeterministicVector768(questionText, 768);
+      const threshold = typeof firebaseStub?.similarityThreshold === 'number' ? firebaseStub.similarityThreshold : 0.30;
+
+      const scoredChunks = activeChunks.map((chunk) => {
+        const { score: lexicalScore, matchedWords } = scoreChunkRelevance(questionText, chunk);
+        const semanticScore =
+          Array.isArray(chunk.embedding) && chunk.embedding.length === 768
+            ? Math.max(0, cosineSimilarityVectors(queryVec768, chunk.embedding))
+            : 0;
+        const combinedScore =
+          semanticScore > 0
+            ? Math.min(1, Math.max(lexicalScore, lexicalScore * 0.65 + semanticScore * 0.35, semanticScore >= 0.45 ? semanticScore : 0))
+            : lexicalScore;
+        return { ...chunk, score: combinedScore, matchedWords };
       });
 
       const docMaxScore = new Map<string, number>();
@@ -1468,12 +1724,11 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
       }
 
       const topDocScore = Array.from(docMaxScore.values()).reduce((max, s) => Math.max(max, s), 0);
+      const contextFoundInFirebase = topDocScore >= threshold;
 
-      // Step 3: Check if vector / file context matched
-      const contextFound = topDocScore >= 0.30;
-
-      if (contextFound) {
-        const docThreshold = Math.max(0.30, topDocScore * 0.72);
+      let matchedChunks: Array<ClientChunk & { score: number; matchedWords: string[] }> = [];
+      if (contextFoundInFirebase) {
+        const docThreshold = Math.max(threshold, topDocScore * 0.72);
         const matchedDocIds = new Set(
           Array.from(docMaxScore.entries())
             .filter(([, score]) => score >= docThreshold)
@@ -1482,8 +1737,8 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             .map(([docId]) => docId)
         );
 
-        const retrievedChunks = scoredChunks
-          .filter(c => matchedDocIds.has(c.docId))
+        matchedChunks = scoredChunks
+          .filter((c) => matchedDocIds.has(c.docId))
           .sort((a, b) => {
             const docScoreDiff = (docMaxScore.get(b.docId) || 0) - (docMaxScore.get(a.docId) || 0);
             if (Math.abs(docScoreDiff) > 0.001) return docScoreDiff;
@@ -1491,14 +1746,141 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             return a.docId.localeCompare(b.docId);
           })
           .slice(0, 6);
+      }
 
+      if (matchedChunks.length > 0) {
         setThinkingSteps([
-          { label: `Searched vector store — matched ${retrievedChunks.length} chunk(s)`, state: 'done' },
-          { label: 'Synthesizing cited answer from matched chunks...', state: 'active' }
+          { label: `Searched Firebase Vector DB — matched ${matchedChunks.length} chunk(s)`, state: 'done' },
+          { label: 'Generating grounded answer via LLM...', state: 'active' }
         ]);
+      } else {
+        setThinkingSteps([
+          { label: 'Searched Firebase Vector DB — no matching context found', state: 'fallback' },
+          { label: 'Routing directly to LLM for deterministic answer...', state: 'active' }
+        ]);
+      }
 
-        const answerText = synthesizeReadableAnswerFromChunks(retrievedChunks);
+      // Step 4: Call server LLM with matched Firebase chunks (or empty [] for direct LLM fallback at temperature 0.1)
+      let res: Response | null = null;
+      const payloadBody = JSON.stringify({
+        question: questionText,
+        useProvidedChunks: true,
+        matchedChunks: matchedChunks.map((c) => ({
+          id: c.id,
+          docId: c.docId,
+          title: c.title,
+          chunkIndex: c.chunkIndex,
+          content: c.content,
+          department: c.department || 'General',
+          score: c.score
+        })),
+        topK: 4
+      });
 
+      const primaryUrl = buildApiUrl('/api/rag/query', githubConfig);
+      try {
+        res = await fetch(primaryUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadBody,
+          signal: AbortSignal.timeout(20000)
+        });
+      } catch {
+        res = null;
+      }
+
+      if ((!res || !res.ok) && primaryUrl !== '/api/rag/query') {
+        try {
+          res = await fetch('/api/rag/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+            signal: AbortSignal.timeout(20000)
+          });
+        } catch {
+          res = null;
+        }
+      }
+
+      if (res && res.ok) {
+        const data = await res.json();
+        let finalAnswer = typeof data.answer === 'string' ? data.answer : '';
+        const sourceChunks = Array.isArray(data.sources) ? data.sources : matchedChunks;
+        const resolvedContextFound = Boolean(data.contextFound);
+        const isLlmFallbackNotice = Boolean(data.llmError) || finalAnswer.startsWith('### AI Generation Notice');
+
+        if (resolvedContextFound && !finalAnswer && sourceChunks.length > 0) {
+          finalAnswer = synthesizeReadableAnswerFromChunks(sourceChunks);
+        }
+
+        const executionMode: 'FirebaseVectorRAG' | 'DirectLlmFallback' = resolvedContextFound
+          ? 'FirebaseVectorRAG'
+          : 'DirectLlmFallback';
+
+        // Persist canonical Q&A stub in Firebase when verified Firebase Admin runs a clean query
+        if (isFirebaseAdmin && firebaseUser && !isLlmFallbackNotice && finalAnswer.trim()) {
+          saveQaCacheToFirestore(
+            {
+              question: questionText,
+              answer: finalAnswer,
+              contextFound: resolvedContextFound,
+              executionMode,
+              corpusVersion: activeCorpusVersion,
+              sources: Array.from(new Set(matchedChunks.map((c) => c.title)))
+            },
+            firebaseUser.uid
+          ).catch((cacheErr) => {
+            console.warn('Could not save Q&A cache stub:', cacheErr);
+          });
+        }
+
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            sender: 'assistant',
+            text: finalAnswer,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            contextFound: resolvedContextFound,
+            retrievedCount: data.retrievedChunksCount || matchedChunks.length,
+            sources: data.sources,
+            citations: data.citations,
+            executionMode,
+            durationMs: data.metrics?.totalDurationMs,
+            pipelineSteps: resolvedContextFound
+              ? [
+                  `Searched Firebase Vector DB (matched ${matchedChunks.length} chunk(s))`,
+                  !isLlmFallbackNotice ? 'Answered with LLM grounded in Firebase context' : 'Synthesized cited answer from Firebase chunks'
+                ]
+              : [
+                  'Searched Firebase Vector DB (no matching context found)',
+                  !isLlmFallbackNotice ? 'Answered directly via LLM fallback' : 'LLM configuration notice'
+                ]
+          }
+        ]);
+        return;
+      }
+
+      if (res && (res.headers.get('content-type') || '').includes('application/json')) {
+        const errJson = await res.json().catch(() => ({}));
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            sender: 'assistant',
+            text: `### Server API Error (HTTP ${res!.status})\n\nThe backend server responded with an error while processing **"${questionText}"**:\n\n* **Details:** ${errJson.error || res!.statusText || 'Unexpected server error'}`,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            contextFound: false,
+            executionMode: 'DirectLlmFallback',
+            pipelineSteps: ['Searched Firebase Vector DB', `Server returned HTTP ${res!.status}`]
+          }
+        ]);
+        return;
+      }
+
+      // Step 5: Offline / static hosting fallback if backend server is unreachable
+      if (matchedChunks.length > 0) {
+        const answerText = synthesizeReadableAnswerFromChunks(matchedChunks);
         setChatMessages((prev) => [
           ...prev,
           {
@@ -1507,10 +1889,10 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             text: answerText,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             contextFound: true,
-            executionMode: 'ClientSideRAG',
-            retrievedCount: retrievedChunks.length,
-            sources: Array.from(new Set(retrievedChunks.map(c => c.title))),
-            citations: retrievedChunks.map(c => ({
+            executionMode: 'FirebaseVectorRAG',
+            retrievedCount: matchedChunks.length,
+            sources: Array.from(new Set(matchedChunks.map((c) => c.title))),
+            citations: matchedChunks.map((c) => ({
               citationLabel: `Doc: ${c.title} #${c.chunkIndex}`,
               documentTitle: c.title,
               chunkIndex: c.chunkIndex,
@@ -1519,29 +1901,27 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
               snippet: c.content.slice(0, 150) + '...'
             })),
             pipelineSteps: [
-              `Searched vector store (matched ${retrievedChunks.length} chunk(s))`,
-              'Synthesized cited answer from vector chunks'
+              `Searched Firebase Vector DB (matched ${matchedChunks.length} chunk(s))`,
+              'Synthesized cited answer from Firebase chunks'
             ]
           }
         ]);
         return;
       }
 
-      // Vector NOT matched and backend server was unreachable
-      const answerText = `### Server Connection Needed for Direct LLM
+      const offlineText = `### Server Connection Needed for Direct LLM
 
-Searched vector knowledge base and found **no matching documents** for **"${questionText}"**.
+Searched Firebase Vector DB and found **no matching documents** for **"${questionText}"**.
 
-* **Why no LLM answer appeared:** Gemini inference runs on the application server so it works consistently for every user without browser keys. This static view could not reach the backend API server.
-* **Next Step:** Open the live full-stack app URL, or have an Admin configure the **Backend Server URL** in GitHub Sync settings.
-* **Note:** Any question matching your uploaded documents continues to answer directly from the synced vector store.`;
+* **Why no LLM answer appeared:** Gemini inference runs on the application server so every user gets consistent results without browser API keys. This static view could not reach the backend API server.
+* **Next Step:** Open the live full-stack app URL, or configure the **Backend Server URL** in Admin Sync settings.`;
 
       setChatMessages((prev) => [
         ...prev,
         {
           id: (Date.now() + 1).toString(),
           sender: 'assistant',
-          text: answerText,
+          text: offlineText,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           contextFound: false,
           executionMode: 'DirectLlmFallback',
@@ -1550,8 +1930,8 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
           citations: [],
           needsSetup: true,
           pipelineSteps: [
-            'Searched vector store (no context found)',
-            'Backend server URL needed for direct LLM in static mode'
+            'Searched Firebase Vector DB (no context found)',
+            'Backend server unreachable for direct LLM fallback'
           ]
         }
       ]);
@@ -1565,7 +1945,7 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           contextFound: false,
           executionMode: 'DirectLlmFallback',
-          pipelineSteps: ['Vector search interrupted — recovered gracefully']
+          pipelineSteps: ['Firebase search interrupted — recovered gracefully']
         }
       ]);
     } finally {
@@ -1733,22 +2113,22 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
                   <button
                     onClick={() => fetchDocuments()}
                     className={`px-3 py-1.5 border rounded-lg text-xs flex items-center gap-1.5 transition-colors ${isDark ? 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/30' : 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200'}`}
-                    title="Fetch latest global chunks from GitHub server">
+                    title="Refresh vector store and Q&A cache from Firebase Firestore">
                     <RefreshCw className="w-3.5 h-3.5 text-sky-400" />
-                    <span>Sync Global</span>
+                    <span>Refresh Store</span>
                   </button>
 
                   <button
-                    onClick={() => handlePushAllToGithub()}
-                    disabled={isSyncingGithub || documents.length === 0}
+                    onClick={() => handlePushAllToFirebase()}
+                    disabled={isSyncingFirebase || documents.length === 0}
                     className={`px-3 py-1.5 border rounded-lg text-xs flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
-                      githubConfig.token || serverGithubConfigured
+                      isFirebaseAdmin
                         ? isDark ? 'bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-300 border-emerald-700/70' : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
                         : isDark ? 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/30' : 'bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-200'
                     }`}
-                    title="Commit local chunked documents permanently to GitHub repository">
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>{isSyncingGithub ? 'Pushing...' : 'Push to GitHub'}</span>
+                    title="Seed or sync all local/server documents into shared Firebase Vector DB">
+                    <Database className="w-3.5 h-3.5" />
+                    <span>{isSyncingFirebase ? 'Syncing Firebase...' : 'Sync to Firebase'}</span>
                   </button>
 
                   <input
@@ -1790,46 +2170,34 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
                 </div>
               </div>
 
-              {/* Global GitHub Storage Status Banner */}
+              {/* Firebase Shared Vector DB & Q&A Cache Status Banner */}
               <div className={`mb-4 p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                githubConfig.token || serverGithubConfigured
-                  ? isDark ? 'bg-sky-950/30 border-sky-800/60 text-sky-200' : 'bg-sky-50 border-sky-200 text-sky-800'
+                isFirebaseAdmin
+                  ? isDark ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200' : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                   : isDark ? 'bg-slate-950/60 border-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
               }`}>
                 <div className="flex items-start sm:items-center gap-2">
-                  <Globe className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${githubConfig.token || serverGithubConfigured ? 'text-sky-400' : 'text-amber-400'}`} />
+                  <Database className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${isFirebaseAdmin ? 'text-emerald-400' : 'text-amber-400'}`} />
                   <div>
-                    <span className="font-semibold">Global GitHub Chunk Store: </span>
-                    <span className="font-mono text-[11px]">{githubConfig.owner}/{githubConfig.repo}/{githubConfig.filePath}</span>
-                    <span className="ml-2 text-[11px] opacity-80">
-                      ({globalSourceLabel === 'github-live'
-                        ? 'Live Global Read Active'
-                        : globalSourceLabel === 'server'
-                        ? 'Server + Global Store Active'
-                        : globalSourceLabel === 'static-bundle'
-                        ? 'Static Bundle Read Active'
-                        : 'Local Browser Store'}
-                      {serverGithubConfigured
-                        ? ` • Server Token Active (branch: ${githubConfig.branch})`
-                        : githubConfig.token
-                        ? ` • Browser Auto-Push Enabled (branch: ${githubConfig.branch})`
-                        : ' • Read-Only until Token Added'})
+                    <span className="font-semibold">Firebase Vector DB &amp; Q&amp;A Stubs: </span>
+                    <span className="text-[11px] opacity-90">
+                      {globalSourceLabel === 'firebase-live'
+                        ? `Live Firebase Read Active (${documents.length} docs, ${clientChunks.length} chunks, ${firebaseQaCache.length} cached answers)`
+                        : `Fallback Store (${globalSourceLabel})`}
+                      {isFirebaseAdmin
+                        ? ` • Google Admin (${firebaseUser?.email})`
+                        : ' • Sign in with Google Admin to write/seed Firebase'}
                     </span>
                   </div>
                 </div>
-                <button
-                  onClick={() => {
-                    setGhDraft(githubConfig);
-                    setGithubTestResult(null);
-                    setShowGithubModal(true);
-                  }}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 border transition-colors ${
-                    githubConfig.token || serverGithubConfigured
-                      ? isDark ? 'bg-sky-900/40 hover:bg-sky-800/50 border-sky-700 text-sky-200' : 'bg-white hover:bg-sky-100 border-sky-300 text-sky-700'
-                      : 'bg-indigo-600 hover:bg-indigo-500 border-indigo-600 text-white'
-                  }`}>
-                  {githubConfig.token || serverGithubConfigured ? 'Configure GitHub Sync' : 'Enable Global GitHub Upload'}
-                </button>
+                {!isFirebaseAdmin && (
+                  <button
+                    onClick={handleFirebaseGoogleLogin}
+                    disabled={isLoggingIn}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white transition-colors">
+                    {isLoggingIn ? 'Signing in...' : 'Sign in with Google for Firebase'}
+                  </button>
+                )}
               </div>
 
               {/* Drag & Drop Zone */}
@@ -1944,28 +2312,18 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
                       <div className="min-w-0">
                         <div className={`font-semibold flex items-center gap-2 flex-wrap ${isDark ? 'text-slate-100' : 'text-slate-800'}`}>
                           <span>{doc.title}</span>
-                          {doc.syncedToGithub ? (
+                          {doc.syncedToFirebase ? (
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${isDark ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                              Firebase Vector DB
+                            </span>
+                          ) : doc.syncedToGithub ? (
                             <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${isDark ? 'bg-sky-950/60 text-sky-300 border-sky-800/70' : 'bg-sky-50 text-sky-700 border-sky-200'}`}>
-                              Global GitHub
+                              Global Store
                             </span>
                           ) : (
-                            <>
-                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${isDark ? 'bg-amber-950/60 text-amber-300 border-amber-800/70' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
-                                Local Pending Sync
-                              </span>
-                              <button
-                                onClick={() => handlePushSingleDoc(doc)}
-                                disabled={isSyncingGithub}
-                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 transition-colors disabled:opacity-50 ${
-                                  isDark
-                                    ? 'bg-sky-950/70 hover:bg-sky-900/70 text-sky-300 border-sky-700/70'
-                                    : 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200'
-                                }`}
-                                title="Push this local document to GitHub so all browsers & devices can access it">
-                                <Cloud className="w-3 h-3" />
-                                <span>{isSyncingGithub ? 'Pushing...' : 'Push'}</span>
-                              </button>
-                            </>
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${isDark ? 'bg-amber-950/60 text-amber-300 border-amber-800/70' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                              Pending Firebase Sync
+                            </span>
                           )}
                         </div>
                         <div className={`text-[11px] font-mono mt-0.5 truncate ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -2908,6 +3266,21 @@ Searched vector knowledge base and found **no matching documents** for **"${ques
             </div>
 
             <div className="space-y-3">
+              <button
+                type="button"
+                onClick={handleFirebaseGoogleLogin}
+                disabled={isLoggingIn}
+                className="w-full py-2.5 px-3 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center gap-2 shadow-md shadow-indigo-600/20 disabled:opacity-50 transition-colors">
+                <Database className="w-3.5 h-3.5" />
+                <span>Sign in with Google (Firebase Admin)</span>
+              </button>
+
+              <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-500">
+                <div className="flex-1 h-px bg-slate-800/50" />
+                <span>or admin credentials</span>
+                <div className="flex-1 h-px bg-slate-800/50" />
+              </div>
+
               <div>
                 <label className={`block text-[11px] font-medium mb-1 ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
                   Username

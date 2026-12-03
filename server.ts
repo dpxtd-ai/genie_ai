@@ -854,6 +854,48 @@ app.post(['/api/auth/login', '/api/v1/auth/login'], (req: Request, res: Response
   });
 });
 
+app.post(['/api/auth/firebase-login', '/api/v1/auth/firebase-login'], async (req: Request, res: Response) => {
+  const { idToken } = req.body || {};
+  if (typeof idToken !== 'string' || !idToken.trim()) {
+    return res.status(400).json({ ok: false, error: 'Firebase idToken is required.' });
+  }
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) {
+      return res.status(400).json({ ok: false, error: 'Firebase config not found on server.' });
+    }
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+    const webApiKey = String(cfg?.apiKey || '').trim();
+    if (!webApiKey) {
+      return res.status(400).json({ ok: false, error: 'Firebase web apiKey missing.' });
+    }
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(webApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: idToken.trim() })
+      }
+    );
+    if (!verifyRes.ok) {
+      return res.status(401).json({ ok: false, error: 'Invalid Firebase ID token.' });
+    }
+    const verifyJson: any = await verifyRes.json();
+    const userInfo = Array.isArray(verifyJson?.users) ? verifyJson.users[0] : null;
+    const email = String(userInfo?.email || '').trim().toLowerCase();
+    const emailVerified = Boolean(userInfo?.emailVerified);
+    const allowedAdminEmail = (process.env.FIREBASE_ADMIN_EMAIL || 'ygyan0804@gmail.com').trim().toLowerCase();
+
+    if (!userInfo || !emailVerified || email !== allowedAdminEmail) {
+      return res.status(403).json({ ok: false, error: 'Verified admin Google account required.' });
+    }
+    const { token, expiresAt } = signAdminToken(email);
+    res.json({ ok: true, username: email, role: 'admin', token, expiresAt });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || 'Firebase token verification failed.' });
+  }
+});
+
 app.get(['/api/auth/session', '/api/v1/auth/session'], (req: Request, res: Response) => {
   const token = extractBearerToken(req);
   const claims = token ? verifyAdminToken(token) : null;
@@ -1125,7 +1167,9 @@ app.post(['/api/rag/query', '/api/v1/rag/query'], async (req: Request, res: Resp
     minSimilarityScore = 0.55,
     topK = 4,
     departmentFilter,
-    userRoles = ['Public']
+    userRoles = ['Public'],
+    useProvidedChunks = false,
+    matchedChunks: externalMatchedChunks
   } = req.body;
 
   if (!question || typeof question !== 'string') {
@@ -1133,82 +1177,104 @@ app.post(['/api/rag/query', '/api/v1/rag/query'], async (req: Request, res: Resp
   }
 
   const startTime = Date.now();
+  let embeddingTimeMs = 0;
+  let vectorSearchTimeMs = 0;
+  let relevantChunks: Array<StoredChunk & { similarityScore: number }> = [];
 
-  // Step 6: Retrieval – Convert question to embedding and search vector store
-  const embedStart = Date.now();
-  const queryEmbedding = await getEmbedding(question);
-  const embeddingTimeMs = Date.now() - embedStart;
+  if (useProvidedChunks) {
+    const extList = Array.isArray(externalMatchedChunks) ? externalMatchedChunks : [];
+    relevantChunks = extList
+      .filter((c: any) => c && typeof c.content === 'string' && c.content.trim().length > 0)
+      .slice(0, 6)
+      .map((c: any, idx: number) => ({
+        id: String(c.id || c.chunkId || `fb_${idx}`),
+        documentId: String(c.docId || c.documentId || `fb_doc_${idx}`),
+        documentTitle: String(c.title || c.documentTitle || 'Document'),
+        chunkIndex: Number(c.chunkIndex ?? idx),
+        content: String(c.content),
+        department: String(c.department || 'General'),
+        requiredSecurityRole: String(c.requiredSecurityRole || 'Public'),
+        embedding: [],
+        tokenCount: Number(c.tokenCount || Math.ceil(String(c.content).length / 4)),
+        similarityScore: Number(c.similarityScore ?? c.score ?? 0.85)
+      }));
+  } else {
+    // Step 6: Retrieval – Convert question to embedding and search vector store
+    const embedStart = Date.now();
+    const queryEmbedding = await getEmbedding(question);
+    embeddingTimeMs = Date.now() - embedStart;
 
-  const searchStart = Date.now();
-  const matchedChunks: Array<StoredChunk & { similarityScore: number }> = [];
+    const searchStart = Date.now();
+    const matchedChunks: Array<StoredChunk & { similarityScore: number }> = [];
 
-  for (const chunk of chunksDatabase.values()) {
-    // Department Filter
-    if (departmentFilter && chunk.department.toLowerCase() !== departmentFilter.toLowerCase()) {
-      continue;
+    for (const chunk of chunksDatabase.values()) {
+      // Department Filter
+      if (departmentFilter && chunk.department.toLowerCase() !== departmentFilter.toLowerCase()) {
+        continue;
+      }
+
+      // RBAC Security Filter
+      const isAllowed = chunk.requiredSecurityRole === 'Public' ||
+        userRoles.map((r: string) => r.toLowerCase()).includes(chunk.requiredSecurityRole.toLowerCase());
+
+      if (!isAllowed) continue;
+
+      const cosineScore = cosineSimilarity(queryEmbedding, chunk.embedding);
+      const relevanceScore = scoreChunkRelevance(question, chunk);
+      const effectiveCosine =
+        cosineScore >= 0.68
+          ? cosineScore
+          : (cosineScore >= 0.52 && relevanceScore >= 0.20 ? cosineScore : 0);
+      const combinedScore = Math.max(effectiveCosine, relevanceScore);
+
+      if (combinedScore >= 0.30) {
+        matchedChunks.push({
+          ...chunk,
+          similarityScore: Math.round(combinedScore * 1000) / 1000
+        });
+      }
     }
 
-    // RBAC Security Filter
-    const isAllowed = chunk.requiredSecurityRole === 'Public' ||
-      userRoles.map((r: string) => r.toLowerCase()).includes(chunk.requiredSecurityRole.toLowerCase());
+    matchedChunks.sort((a, b) => b.similarityScore - a.similarityScore);
 
-    if (!isAllowed) continue;
-
-    const cosineScore = cosineSimilarity(queryEmbedding, chunk.embedding);
-    const relevanceScore = scoreChunkRelevance(question, chunk);
-    const effectiveCosine =
-      cosineScore >= 0.68
-        ? cosineScore
-        : (cosineScore >= 0.52 && relevanceScore >= 0.20 ? cosineScore : 0);
-    const combinedScore = Math.max(effectiveCosine, relevanceScore);
-
-    if (combinedScore >= 0.30) {
-      matchedChunks.push({
-        ...chunk,
-        similarityScore: Math.round(combinedScore * 1000) / 1000
-      });
+    const docMaxScore = new Map<string, number>();
+    for (const c of matchedChunks) {
+      docMaxScore.set(c.documentId, Math.max(docMaxScore.get(c.documentId) || 0, c.similarityScore));
     }
-  }
+    const topDocScore = Array.from(docMaxScore.values()).reduce((max, s) => Math.max(max, s), 0);
+    const docThreshold = Math.max(0.30, topDocScore * 0.72);
 
-  matchedChunks.sort((a, b) => b.similarityScore - a.similarityScore);
+    // Collect chunks only from winning documents so unrelated docs never leak in
+    const matchedDocIds = new Set(
+      Array.from(docMaxScore.entries())
+        .filter(([, score]) => score >= docThreshold)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([docId]) => docId)
+    );
+    const expandedChunks: Array<StoredChunk & { similarityScore: number }> = [];
 
-  const docMaxScore = new Map<string, number>();
-  for (const c of matchedChunks) {
-    docMaxScore.set(c.documentId, Math.max(docMaxScore.get(c.documentId) || 0, c.similarityScore));
-  }
-  const topDocScore = Array.from(docMaxScore.values()).reduce((max, s) => Math.max(max, s), 0);
-  const docThreshold = Math.max(0.30, topDocScore * 0.72);
-
-  // Collect chunks only from winning documents so unrelated docs never leak in
-  const matchedDocIds = new Set(
-    Array.from(docMaxScore.entries())
-      .filter(([, score]) => score >= docThreshold)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 2)
-      .map(([docId]) => docId)
-  );
-  const expandedChunks: Array<StoredChunk & { similarityScore: number }> = [];
-
-  for (const chunk of chunksDatabase.values()) {
-    if (matchedDocIds.has(chunk.documentId)) {
-      const matchItem = matchedChunks.find(m => m.id === chunk.id);
-      expandedChunks.push({
-        ...chunk,
-        similarityScore: matchItem ? matchItem.similarityScore : (docMaxScore.get(chunk.documentId) || 0.75)
-      });
+    for (const chunk of chunksDatabase.values()) {
+      if (matchedDocIds.has(chunk.documentId)) {
+        const matchItem = matchedChunks.find(m => m.id === chunk.id);
+        expandedChunks.push({
+          ...chunk,
+          similarityScore: matchItem ? matchItem.similarityScore : (docMaxScore.get(chunk.documentId) || 0.75)
+        });
+      }
     }
+
+    // Sort by winning document rank and chunkIndex so the AI reads coherent context
+    expandedChunks.sort((a, b) => {
+      const docScoreDiff = (docMaxScore.get(b.documentId) || 0) - (docMaxScore.get(a.documentId) || 0);
+      if (Math.abs(docScoreDiff) > 0.001) return docScoreDiff;
+      if (a.documentId === b.documentId) return a.chunkIndex - b.chunkIndex;
+      return a.documentId.localeCompare(b.documentId);
+    });
+
+    relevantChunks = (expandedChunks.length > 0 ? expandedChunks : matchedChunks).slice(0, 6);
+    vectorSearchTimeMs = Date.now() - searchStart;
   }
-
-  // Sort by winning document rank and chunkIndex so the AI reads coherent context
-  expandedChunks.sort((a, b) => {
-    const docScoreDiff = (docMaxScore.get(b.documentId) || 0) - (docMaxScore.get(a.documentId) || 0);
-    if (Math.abs(docScoreDiff) > 0.001) return docScoreDiff;
-    if (a.documentId === b.documentId) return a.chunkIndex - b.chunkIndex;
-    return a.documentId.localeCompare(b.documentId);
-  });
-
-  const relevantChunks = (expandedChunks.length > 0 ? expandedChunks : matchedChunks).slice(0, 6);
-  const vectorSearchTimeMs = Date.now() - searchStart;
 
   // Step 7: LLM – Send only relevant context to the LLM.
   // CRITICAL REQUIREMENT #7: If no context found with vector search then same input text send to llm.
@@ -1255,7 +1321,7 @@ Use clean markdown with headings (###), bold key terms, bullet points, and code 
     contents: promptToSend,
     config: {
       systemInstruction,
-      temperature: contextFound ? 0.1 : 0.7,
+      temperature: 0.1,
     }
   });
 
@@ -1485,6 +1551,8 @@ app.post(['/api/documents/upload-file', '/api/v1/documents/upload-file'], requir
       totalTokens: chunks.reduce((acc, c) => acc + c.tokenCount, 0),
       cleanedLength: cleaned.length,
       preview: cleaned.slice(0, 200) + '...',
+      document: docEntry,
+      chunks,
       githubSync: ghSync
     });
   } catch (error: any) {

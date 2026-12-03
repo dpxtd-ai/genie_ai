@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // Reusable Hardened Security Primitives
+    // =========================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'ygyan0804@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSecurityRole(role) {
+      return role is string && role in ['Public', 'InternalEmployee', 'ConfidentialAdmin'];
+    }
+
+    // =========================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================
+    function isValidAdminUser(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == adminUid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 256 &&
+        data.role == 'admin' &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRagDocument(data, docId) {
+      return data.keys().hasAll([
+          'id', 'title', 'fileName', 'department', 'requiredSecurityRole',
+          'characterCount', 'estimatedTokens', 'chunksCount', 'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'fileName', 'department', 'requiredSecurityRole',
+          'characterCount', 'estimatedTokens', 'chunksCount', 'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 100 &&
+        isValidSecurityRole(data.requiredSecurityRole) &&
+        data.characterCount is int && data.characterCount >= 0 && data.characterCount <= 5000000 &&
+        data.estimatedTokens is int && data.estimatedTokens >= 0 && data.estimatedTokens <= 2000000 &&
+        data.chunksCount is int && data.chunksCount >= 0 && data.chunksCount <= 5000 &&
+        isValidId(data.ownerUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRagChunk(data, chunkId) {
+      return data.keys().hasAll([
+          'id', 'docId', 'title', 'chunkIndex', 'content', 'department',
+          'requiredSecurityRole', 'tokenCount', 'embedding', 'ownerUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'docId', 'title', 'chunkIndex', 'content', 'department',
+          'requiredSecurityRole', 'tokenCount', 'embedding', 'ownerUid', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == chunkId &&
+        isValidId(data.docId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 5000 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 100 &&
+        isValidSecurityRole(data.requiredSecurityRole) &&
+        data.tokenCount is int && data.tokenCount >= 0 && data.tokenCount <= 4000 &&
+        data.embedding is list &&
+        data.embedding.size() <= 1024 &&
+        (data.embedding.size() == 0 || data.embedding[0] is number) &&
+        isValidId(data.ownerUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRagQaCacheEntry(data, cacheId) {
+      return data.keys().hasAll([
+          'id', 'normalizedQuestion', 'question', 'answer', 'contextFound',
+          'executionMode', 'corpusVersion', 'sources', 'visibility',
+          'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'normalizedQuestion', 'question', 'answer', 'contextFound',
+          'executionMode', 'corpusVersion', 'sources', 'visibility',
+          'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == cacheId &&
+        data.normalizedQuestion is string && data.normalizedQuestion.size() >= 1 && data.normalizedQuestion.size() <= 1000 &&
+        data.question is string && data.question.size() >= 1 && data.question.size() <= 1000 &&
+        data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 24000 &&
+        data.contextFound is bool &&
+        data.executionMode is string && data.executionMode in ['FirebaseVectorRAG', 'DirectLlmFallback'] &&
+        data.corpusVersion is string && data.corpusVersion.size() >= 1 && data.corpusVersion.size() <= 128 &&
+        data.sources is list &&
+        data.sources.size() <= 20 &&
+        (data.sources.size() == 0 || data.sources[0] is string) &&
+        data.visibility == 'public' &&
+        isValidId(data.ownerUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppStub(data, stubId) {
+      return data.keys().hasAll([
+          'id', 'corpusVersion', 'similarityThreshold', 'starterQuestions',
+          'visibility', 'ownerUid', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'corpusVersion', 'similarityThreshold', 'starterQuestions',
+          'visibility', 'ownerUid', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == stubId &&
+        data.corpusVersion is string && data.corpusVersion.size() >= 1 && data.corpusVersion.size() <= 128 &&
+        data.similarityThreshold is number && data.similarityThreshold >= 0.0 && data.similarityThreshold <= 1.0 &&
+        data.starterQuestions is list &&
+        data.starterQuestions.size() <= 20 &&
+        (data.starterQuestions.size() == 0 || data.starterQuestions[0] is string) &&
+        data.visibility == 'public' &&
+        isValidId(data.ownerUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================
+    // Collection Match Rules
+    // =========================================================
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && ((isVerifiedUser() && request.auth.uid == adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming(), adminUid) &&
+        incoming().createdAt == request.time;
+      allow update: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming(), adminUid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role']);
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid);
+    }
+
+    match /rag_documents/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || (resource != null && existing().requiredSecurityRole == 'Public'));
+      allow list: if isAdmin() || existing().requiredSecurityRole == 'Public';
+      allow create: if isAdmin() &&
+        isValidId(docId) &&
+        isValidRagDocument(incoming(), docId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(docId) &&
+        isValidRagDocument(incoming(), docId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'fileName', 'department', 'requiredSecurityRole',
+          'characterCount', 'estimatedTokens', 'chunksCount', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    match /rag_chunks/{chunkId} {
+      allow get: if isValidId(chunkId) && (isAdmin() || (resource != null && existing().requiredSecurityRole == 'Public'));
+      allow list: if isAdmin() || existing().requiredSecurityRole == 'Public';
+      allow create: if isAdmin() &&
+        isValidId(chunkId) &&
+        isValidRagChunk(incoming(), chunkId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/rag_documents/$(incoming().docId)) ||
+          existsAfter(/databases/$(database)/documents/rag_documents/$(incoming().docId))
+        );
+      allow update: if isAdmin() &&
+        isValidId(chunkId) &&
+        isValidRagChunk(incoming(), chunkId) &&
+        incoming().id == existing().id &&
+        incoming().docId == existing().docId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'content', 'department', 'requiredSecurityRole', 'tokenCount', 'embedding'
+        ]);
+      allow delete: if isAdmin() && isValidId(chunkId);
+    }
+
+    match /rag_qa_cache/{cacheId} {
+      allow get: if isValidId(cacheId) && (isAdmin() || (resource != null && existing().visibility == 'public'));
+      allow list: if isAdmin() || existing().visibility == 'public';
+      allow create: if isAdmin() &&
+        isValidId(cacheId) &&
+        isValidRagQaCacheEntry(incoming(), cacheId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(cacheId) &&
+        isValidRagQaCacheEntry(incoming(), cacheId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'question', 'answer', 'contextFound', 'executionMode', 'corpusVersion', 'sources', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(cacheId);
+    }
+
+    match /app_stubs/{stubId} {
+      allow get: if isValidId(stubId) && (isAdmin() || (resource != null && existing().visibility == 'public'));
+      allow list: if isAdmin() || existing().visibility == 'public';
+      allow create: if isAdmin() &&
+        isValidId(stubId) &&
+        isValidAppStub(incoming(), stubId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(stubId) &&
+        isValidAppStub(incoming(), stubId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'corpusVersion', 'similarityThreshold', 'starterQuestions', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(stubId);
+    }
+  }
+}

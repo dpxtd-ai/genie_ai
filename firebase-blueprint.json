@@ -1,0 +1,359 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator identity registered in Firestore for knowledge base management.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address.",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Assigned administrative role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin record was created."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "RagDocument": {
+      "title": "RagDocument",
+      "description": "Knowledge base source document metadata persisted in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable document title.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original uploaded file name.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "department": {
+          "type": "string",
+          "description": "Department or domain category for filtering.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "requiredSecurityRole": {
+          "type": "string",
+          "enum": ["Public", "InternalEmployee", "ConfidentialAdmin"],
+          "description": "RBAC visibility classification for this document."
+        },
+        "characterCount": {
+          "type": "integer",
+          "description": "Total cleaned character count of the source document."
+        },
+        "estimatedTokens": {
+          "type": "integer",
+          "description": "Estimated token count for the source document."
+        },
+        "chunksCount": {
+          "type": "integer",
+          "description": "Number of vector chunks generated from this document."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the uploader.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "fileName",
+        "department",
+        "requiredSecurityRole",
+        "characterCount",
+        "estimatedTokens",
+        "chunksCount",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RagChunk": {
+      "title": "RagChunk",
+      "description": "Chunked text segment with 768-dimensional L2-normalized embedding stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique chunk identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "docId": {
+          "type": "string",
+          "description": "Parent RagDocument identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Parent document title for inline citations.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based ordinal index of this chunk within the parent document."
+        },
+        "content": {
+          "type": "string",
+          "description": "Cleaned chunk text content.",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "department": {
+          "type": "string",
+          "description": "Department classification inherited from parent document.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "requiredSecurityRole": {
+          "type": "string",
+          "enum": ["Public", "InternalEmployee", "ConfidentialAdmin"],
+          "description": "RBAC security role inherited from parent document."
+        },
+        "tokenCount": {
+          "type": "integer",
+          "description": "Approximate token length of this chunk."
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Normalized dense embedding vector (up to 1024 floats)."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the uploader.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "docId",
+        "title",
+        "chunkIndex",
+        "content",
+        "department",
+        "requiredSecurityRole",
+        "tokenCount",
+        "embedding",
+        "ownerUid",
+        "createdAt"
+      ]
+    },
+    "RagQaCacheEntry": {
+      "title": "RagQaCacheEntry",
+      "description": "Canonical Q&A response stub cached in Firestore so all users receive consistent answers for identical questions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Deterministic cache key ID derived from normalized question and corpus version.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "normalizedQuestion": {
+          "type": "string",
+          "description": "Normalized lowercase trimmed question string.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "question": {
+          "type": "string",
+          "description": "Representative user question.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "answer": {
+          "type": "string",
+          "description": "Canonical markdown answer returned to all users.",
+          "minLength": 1,
+          "maxLength": 24000
+        },
+        "contextFound": {
+          "type": "boolean",
+          "description": "Whether the answer was grounded in Firebase Vector DB chunks."
+        },
+        "executionMode": {
+          "type": "string",
+          "enum": ["FirebaseVectorRAG", "DirectLlmFallback"],
+          "description": "Execution route taken to produce the answer."
+        },
+        "corpusVersion": {
+          "type": "string",
+          "description": "Knowledge base corpus version signature when this answer was cached.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sources": {
+          "type": "array",
+          "description": "Bounded list of matched source document titles."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Visibility scope of the shared response cache."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who cached the canonical response.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "normalizedQuestion",
+        "question",
+        "answer",
+        "contextFound",
+        "executionMode",
+        "corpusVersion",
+        "sources",
+        "visibility",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppStub": {
+      "title": "AppStub",
+      "description": "Shared application configuration, prompt stubs, and corpus metadata stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stub document key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "corpusVersion": {
+          "type": "string",
+          "description": "Current global vector store version identifier.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "similarityThreshold": {
+          "type": "number",
+          "description": "Shared similarity cutoff used across clients."
+        },
+        "starterQuestions": {
+          "type": "array",
+          "description": "Bounded list of shared quick-test starter questions."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Public visibility flag for shared app configuration."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "corpusVersion",
+        "similarityThreshold",
+        "starterQuestions",
+        "visibility",
+        "ownerUid",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted administrator records keyed by Firebase Auth UID."
+    },
+    "/rag_documents/{docId}": {
+      "schema": { "$ref": "#/entities/RagDocument" },
+      "description": "Shared knowledge base document catalog."
+    },
+    "/rag_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/RagChunk" },
+      "description": "Shared 768-d vector chunks linked to parent RagDocument records."
+    },
+    "/rag_qa_cache/{cacheId}": {
+      "schema": { "$ref": "#/entities/RagQaCacheEntry" },
+      "description": "Canonical Q&A response cache stubs ensuring consistent answers across all users."
+    },
+    "/app_stubs/{stubId}": {
+      "schema": { "$ref": "#/entities/AppStub" },
+      "description": "Shared application stubs, corpus version, and starter prompt settings."
+    }
+  }
+}

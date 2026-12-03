@@ -609,16 +609,22 @@ export default function App() {
     serverGithubConfigured: boolean;
     docs: StoredDoc[];
     chunks: ClientChunk[];
+    qaCache: FirebaseQaCacheEntry[];
+    appStub: FirebaseAppStub | null;
   }> => {
     const activeGhConfig = overrideConfig || githubConfig;
     let remoteDocs: StoredDoc[] = [];
     let remoteChunks: ClientChunk[] = [];
+    let remoteQaCache: FirebaseQaCacheEntry[] = firebaseQaCache;
+    let remoteAppStub: FirebaseAppStub | null = firebaseStub;
     let fetchedRemote = false;
     let detectedServerGithub = serverGithubConfigured;
 
     // 1. Primary Shared Store: Firebase Firestore Vector DB + Q&A Stubs
     try {
       const fbStore = await fetchVectorStoreFromFirestore(isFirebaseAdmin);
+      remoteQaCache = fbStore.qaCache;
+      remoteAppStub = fbStore.appStub;
       setFirebaseQaCache(fbStore.qaCache);
       setFirebaseStub(fbStore.appStub);
       setFirebaseOnline(true);
@@ -765,7 +771,9 @@ export default function App() {
     return {
       serverGithubConfigured: detectedServerGithub,
       docs: finalDocs,
-      chunks: finalChunks
+      chunks: finalChunks,
+      qaCache: remoteQaCache,
+      appStub: remoteAppStub
     };
   };
 
@@ -1677,25 +1685,74 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
     setThinkingSteps([{ label: 'Searching Firebase Vector DB & Q&A cache...', state: 'active' }]);
 
     try {
-      const normalizedQ = normalizeQuestionKey(questionText);
-      const baseCorpusVersion = firebaseStub?.corpusVersion || (documents.length > 0 ? `v_corpus_${documents.length}` : 'v_default');
-      const activeCorpusVersion = `${baseCorpusVersion}__r2`;
+      // Ensure Firebase stub, Q&A cache, and chunks are hydrated before evaluating cache keys (avoids initial mount race)
+      let activeStub = firebaseStub;
+      let activeQaCache = firebaseQaCache;
+      let activeChunks = clientChunks;
+      let activeDocsCount = documents.length;
 
-      // Step 1: Check Firebase canonical Q&A stub cache first so every user receives consistent answers
-      let cachedHit: FirebaseQaCacheEntry | null =
-        firebaseQaCache.find(
-          (entry) =>
-            entry.corpusVersion === activeCorpusVersion &&
-            (entry.normalizedQuestion === normalizedQ || normalizeQuestionKey(entry.question) === normalizedQ)
-        ) || null;
-
-      if (!cachedHit && firebaseOnline) {
-        cachedHit = await lookupQaCacheInFirestore(questionText, activeCorpusVersion);
+      if (!activeStub || activeChunks.length === 0) {
+        try {
+          const loaded = await fetchDocuments();
+          if (loaded.appStub) activeStub = loaded.appStub;
+          if (loaded.qaCache.length > 0) activeQaCache = loaded.qaCache;
+          if (loaded.chunks.length > 0) activeChunks = loaded.chunks;
+          if (loaded.docs.length > 0) activeDocsCount = loaded.docs.length;
+        } catch {
+          // Proceed gracefully with currently available state
+        }
       }
 
-      if (cachedHit && cachedHit.answer && !cachedHit.answer.includes('### Key Details from Knowledge Base')) {
+      const normalizedQ = normalizeQuestionKey(questionText);
+      const baseCorpusVersion = activeStub?.corpusVersion || (activeDocsCount > 0 ? `v_corpus_${activeDocsCount}` : 'v_default');
+      const activeCorpusVersion = `${baseCorpusVersion}__r2`;
+      const candidateVersions = Array.from(new Set([activeCorpusVersion, baseCorpusVersion]));
+
+      const isValidCachedEntry = (entry: FirebaseQaCacheEntry | null | undefined): entry is FirebaseQaCacheEntry => {
+        if (!entry || !entry.answer) return false;
+        if (entry.answer.includes('### Key Details from Knowledge Base')) return false;
+        const normEntryQ = entry.normalizedQuestion || normalizeQuestionKey(entry.question || '');
+        if (
+          entry.contextFound &&
+          normEntryQ.includes('class') &&
+          !normEntryQ.includes('reflection') &&
+          Array.isArray(entry.sources) &&
+          entry.sources.includes('Reflection')
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      // Step 1: Check Firebase canonical Q&A stub cache first (prefer __r2 namespace, then base corpusVersion)
+      let cachedHit: FirebaseQaCacheEntry | null = null;
+      for (const ver of candidateVersions) {
+        const memMatch = activeQaCache.find(
+          (entry) =>
+            entry.corpusVersion === ver &&
+            (entry.normalizedQuestion === normalizedQ || normalizeQuestionKey(entry.question) === normalizedQ) &&
+            isValidCachedEntry(entry)
+        );
+        if (memMatch) {
+          cachedHit = memMatch;
+          break;
+        }
+      }
+
+      if (!cachedHit && firebaseOnline) {
+        for (const ver of candidateVersions) {
+          const remoteMatch = await lookupQaCacheInFirestore(questionText, ver);
+          if (isValidCachedEntry(remoteMatch)) {
+            cachedHit = remoteMatch;
+            break;
+          }
+        }
+      }
+
+      if (cachedHit) {
+        const matchedVer = cachedHit.corpusVersion || activeCorpusVersion;
         setThinkingSteps([
-          { label: `Matched Firebase Q&A cache (${activeCorpusVersion})`, state: 'done' },
+          { label: `Matched Firebase Q&A cache (${matchedVer})`, state: 'done' },
           { label: 'Returning canonical response...', state: 'done' }
         ]);
         setChatMessages((prev) => [
@@ -1710,7 +1767,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             sources: cachedHit!.sources || [],
             executionMode: cachedHit!.executionMode,
             pipelineSteps: [
-              `Matched Firebase Q&A cache (corpus ${activeCorpusVersion})`,
+              `Matched Firebase Q&A cache (corpus ${matchedVer})`,
               cachedHit!.contextFound ? 'Served deterministic Firebase RAG response' : 'Served deterministic Firebase cached LLM response'
             ]
           }
@@ -1718,22 +1775,9 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
         return;
       }
 
-      // Step 2: Hydrate vector chunks from Firebase Firestore (or fallback store if empty)
-      let activeChunks = clientChunks;
-      if (activeChunks.length === 0) {
-        try {
-          const loaded = await fetchDocuments();
-          if (loaded.chunks.length > 0) {
-            activeChunks = loaded.chunks;
-          }
-        } catch {
-          // Proceed with empty chunks -> direct LLM fallback
-        }
-      }
-
-      // Step 3: Score Firebase Vector DB chunks using both deterministic 768-d cosine similarity & lexical matching
+      // Step 2: Score Firebase Vector DB chunks using both deterministic 768-d cosine similarity & lexical matching
       const queryVec768 = generateDeterministicVector768(questionText, 768);
-      const threshold = typeof firebaseStub?.similarityThreshold === 'number' ? firebaseStub.similarityThreshold : 0.30;
+      const threshold = typeof activeStub?.similarityThreshold === 'number' ? activeStub.similarityThreshold : 0.30;
 
       const scoredChunks = activeChunks.map((chunk) => {
         const { score: lexicalScore, matchedWords } = scoreChunkRelevance(questionText, chunk);
@@ -1939,12 +1983,12 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
         return;
       }
 
-      const offlineText = `### Server Connection Needed for Direct LLM
+      const offlineText = `### Live LLM Server Unavailable on Static Hosting
 
-Searched Firebase Vector DB and found **no matching documents** for **"${questionText}"**.
+Searched Firebase Vector DB and Q&A cache and found **no matching pre-indexed documents or cached answer** for **"${questionText}"**.
 
-* **Why no LLM answer appeared:** Gemini inference runs on the application server so every user gets consistent results without browser API keys. This static view could not reach the backend API server.
-* **Next Step:** Open the live full-stack app URL, or configure the **Backend Server URL** in Admin Sync settings.`;
+* **Why this happens on GitHub Pages:** GitHub Pages hosts static frontend files only and does not run the Node/Express server or store \`GEMINI_API_KEY\`. Questions matched by Firebase Vector DB or already cached in Firebase work directly here, while brand-new uncached LLM questions require a running backend server.
+* **Next Step:** Open the live full-stack app URL, ask questions covered by the knowledge base, or configure a deployed **Backend Server URL** (\`VITE_BACKEND_URL\`) in Admin Sync settings.`;
 
       setChatMessages((prev) => [
         ...prev,
@@ -2462,30 +2506,18 @@ Searched Firebase Vector DB and found **no matching documents** for **"${questio
                         dangerouslySetInnerHTML={{ __html: renderFormattedMarkdown(msg.text) }}
                       />
 
-                      {msg.needsSetup && (
+                      {msg.needsSetup && isAdmin && (
                         <div className="pt-2 border-t border-slate-800/30 flex flex-wrap gap-2">
-                          {isAdmin ? (
-                            <button
-                              onClick={() => {
-                                setGhDraft(githubConfig);
-                                setGithubTestResult(null);
-                                setShowGithubModal(true);
-                              }}
-                              className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-600 hover:bg-sky-500 text-white flex items-center gap-1.5">
-                              <Globe className="w-3 h-3" />
-                              <span>Configure Backend Server URL</span>
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => {
-                                setLoginError(null);
-                                setShowLoginModal(true);
-                              }}
-                              className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5">
-                              <Lock className="w-3 h-3" />
-                              <span>Admin Login to Configure Backend Server</span>
-                            </button>
-                          )}
+                          <button
+                            onClick={() => {
+                              setGhDraft(githubConfig);
+                              setGithubTestResult(null);
+                              setShowGithubModal(true);
+                            }}
+                            className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-600 hover:bg-sky-500 text-white flex items-center gap-1.5">
+                            <Globe className="w-3 h-3" />
+                            <span>Configure Backend Server URL</span>
+                          </button>
                         </div>
                       )}
                     </div>

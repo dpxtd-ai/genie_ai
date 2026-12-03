@@ -538,6 +538,15 @@ const STOP_WORDS = new Set([
   'done', 'have', 'has', 'had', 'give', 'explain', 'describe', 'define', 'please'
 ]);
 
+const GENERIC_QUALIFIER_WORDS = new Set([
+  'c#', 'csharp', '.net', 'dotnet', 'net', 'java', 'python', 'javascript', 'typescript',
+  'js', 'ts', 'react', 'angular', 'node', 'nodejs', 'sql', 'postgres', 'postgresql',
+  'firebase', 'firestore', 'api', 'code', 'example', 'examples', 'syntax', 'overview',
+  'basics', 'introduction', 'intro', 'guide', 'tutorial', 'difference', 'between',
+  'pros', 'cons', 'advantages', 'disadvantages', 'use', 'used', 'using', 'work', 'works',
+  'working', 'concept', 'feature', 'features', 'programming', 'language', 'system', 'data'
+]);
+
 function scoreChunkRelevance(
   query: string,
   chunk: { title?: string; documentTitle?: string; content: string }
@@ -548,6 +557,10 @@ function scoreChunkRelevance(
 
   if (queryTerms.length === 0) return 0;
 
+  const subjectTermsList = queryTerms.filter(w => !GENERIC_QUALIFIER_WORDS.has(w));
+  const requiredSubjects = subjectTermsList.length > 0 ? subjectTermsList : queryTerms;
+  const subjectTermSet = new Set(requiredSubjects);
+
   const titleTokens = splitCamelAndWords(chunk.title || chunk.documentTitle || '');
   const titleTokenSet = new Set(titleTokens);
   const contentTokens = splitCamelAndWords(chunk.content);
@@ -555,6 +568,8 @@ function scoreChunkRelevance(
   const allTokens = Array.from(new Set([...titleTokens, ...contentTokens]));
 
   let totalTermScore = 0;
+  let matchedSubjectCount = 0;
+  let subjectScoreSum = 0;
 
   for (const qTerm of queryTerms) {
     let bestTermScore = 0;
@@ -581,12 +596,27 @@ function scoreChunkRelevance(
 
     if (bestTermScore >= 0.72) {
       totalTermScore += bestTermScore;
+      if (subjectTermSet.has(qTerm) && bestTermScore >= 0.78) {
+        matchedSubjectCount++;
+        subjectScoreSum += Math.min(bestTermScore, 1.2);
+      }
     }
+  }
+
+  // Prevent generic tech qualifiers (e.g. "c#") alone from matching unrelated docs (e.g. "class in c#" matching "Reflection")
+  const minRequiredSubjects = requiredSubjects.length === 1 ? 1 : Math.ceil(requiredSubjects.length * 0.5);
+  if (matchedSubjectCount < minRequiredSubjects) {
+    return 0;
+  }
+
+  const subjectCoverage = subjectScoreSum / requiredSubjects.length;
+  if (subjectCoverage < 0.50) {
+    return 0;
   }
 
   const coverage = totalTermScore / queryTerms.length;
   let titleBonus = 0;
-  for (const qTerm of queryTerms) {
+  for (const qTerm of requiredSubjects) {
     for (const tWord of titleTokens) {
       const titleSim = computeWordSimilarity(qTerm, tWord);
       if (titleSim >= 0.78) {
@@ -1019,10 +1049,11 @@ app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
   });
 });
 
-// Multi-model fallback chain to handle rate limits and availability gracefully
+// Multi-model fallback chain prioritizing low-latency, high-availability models first
 const CANDIDATE_LLM_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite'
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen'
 ];
 
 function synthesizeReadableAnswerFromChunks(
@@ -1289,17 +1320,17 @@ app.post(['/api/rag/query', '/api/v1/rag/query'], async (req: Request, res: Resp
 
   if (contextFound) {
     systemInstruction = `You are Genie, a principal software engineer and enterprise AI assistant.
-Your objective is to provide a clear, complete, well-structured, and authoritative answer grounded strictly in the retrieved context.
+Your objective is to provide a clear, complete, well-structured, and authoritative answer formatted specifically for the user's question using the retrieved vector context.
 
 CRITICAL QUALITY STANDARDS:
-1. CONTEXT GROUNDING & CITATIONS:
-   - Ground your answer thoroughly in the provided document context chunks.
-   - Cite the sources inline with [Doc: <Title> #<Index>] when referencing statements, profiles, concepts, or pros/cons from them.
-2. COMPLETENESS & STRUCTURE:
-   - Start with a direct, natural answer to the user's question.
+1. QUESTION-TAILORED FORMATTING:
+   - Always format and organize your answer to directly answer the user's specific question—do NOT dump raw chunk text verbatim.
+   - Start with a direct, natural answer to the question.
    - Organize supporting details under clear Markdown headings (###) and concise bullet points with bold key terms.
-   - When asked for "Pros and Cons" or technical implementation details, include thorough explanations and include code examples only when relevant to the question/context.
-   - NEVER leave any section or bullet incomplete or include unrelated documents.`;
+   - Include code examples or comparisons if helpful and directly relevant to the user's question.
+2. CONTEXT GROUNDING & CITATIONS:
+   - Ground your facts in the provided document context chunks and cite them inline with [Doc: <Title> #<Index>].
+   - If the provided chunks only partially cover the question, answer what is supported from the chunks with citations and clearly address the rest of the question accurately without inventing fake citations.`;
 
     promptToSend = `=== RETRIEVED KNOWLEDGE BASE CONTEXT ===
 ${relevantChunks.map(c => `--- [Doc: ${c.documentTitle} #${c.chunkIndex}] (Similarity: ${c.similarityScore}, Dept: ${c.department}) ---\n${c.content}\n`).join('\n')}
@@ -1307,7 +1338,7 @@ ${relevantChunks.map(c => `--- [Doc: ${c.documentTitle} #${c.chunkIndex}] (Simil
 === USER QUESTION ===
 ${question}
 
-Please answer the user's question thoroughly and cleanly according to the quality standards above, with inline [Doc: <Title> #<Index>] citations.`;
+Please format a clear, direct, well-structured answer specifically tailored to the user's question above, with inline [Doc: <Title> #<Index>] citations.`;
   } else {
     // REQUIREMENT #7: If no context found with vector search then same input text send to llm.
     systemInstruction = `You are Genie, a principal software engineer and knowledgeable assistant. 

@@ -221,6 +221,15 @@ const STOP_WORDS = new Set([
   'done', 'have', 'has', 'had', 'give', 'explain', 'describe', 'define', 'please'
 ]);
 
+const GENERIC_QUALIFIER_WORDS = new Set([
+  'c#', 'csharp', '.net', 'dotnet', 'net', 'java', 'python', 'javascript', 'typescript',
+  'js', 'ts', 'react', 'angular', 'node', 'nodejs', 'sql', 'postgres', 'postgresql',
+  'firebase', 'firestore', 'api', 'code', 'example', 'examples', 'syntax', 'overview',
+  'basics', 'introduction', 'intro', 'guide', 'tutorial', 'difference', 'between',
+  'pros', 'cons', 'advantages', 'disadvantages', 'use', 'used', 'using', 'work', 'works',
+  'working', 'concept', 'feature', 'features', 'programming', 'language', 'system', 'data'
+]);
+
 function scoreChunkRelevance(
   query: string,
   chunk: { title?: string; content: string }
@@ -231,6 +240,10 @@ function scoreChunkRelevance(
 
   if (queryTerms.length === 0) return { score: 0, matchedWords: [] };
 
+  const subjectTermsList = queryTerms.filter(w => !GENERIC_QUALIFIER_WORDS.has(w));
+  const requiredSubjects = subjectTermsList.length > 0 ? subjectTermsList : queryTerms;
+  const subjectTermSet = new Set(requiredSubjects);
+
   const titleTokens = splitCamelAndWords(chunk.title || '');
   const titleTokenSet = new Set(titleTokens);
   const contentTokens = splitCamelAndWords(chunk.content);
@@ -239,6 +252,8 @@ function scoreChunkRelevance(
 
   const matchedWords: string[] = [];
   let totalTermScore = 0;
+  let matchedSubjectCount = 0;
+  let subjectScoreSum = 0;
 
   for (const qTerm of queryTerms) {
     let bestTermScore = 0;
@@ -266,12 +281,26 @@ function scoreChunkRelevance(
     if (bestTermScore >= 0.72) {
       matchedWords.push(qTerm);
       totalTermScore += bestTermScore;
+      if (subjectTermSet.has(qTerm) && bestTermScore >= 0.78) {
+        matchedSubjectCount++;
+        subjectScoreSum += Math.min(bestTermScore, 1.2);
+      }
     }
+  }
+
+  const minRequiredSubjects = requiredSubjects.length === 1 ? 1 : Math.ceil(requiredSubjects.length * 0.5);
+  if (matchedSubjectCount < minRequiredSubjects) {
+    return { score: 0, matchedWords: [] };
+  }
+
+  const subjectCoverage = subjectScoreSum / requiredSubjects.length;
+  if (subjectCoverage < 0.50) {
+    return { score: 0, matchedWords: [] };
   }
 
   const coverage = totalTermScore / queryTerms.length;
   let titleBonus = 0;
-  for (const qTerm of queryTerms) {
+  for (const qTerm of requiredSubjects) {
     for (const tWord of titleTokens) {
       const titleSim = computeWordSimilarity(qTerm, tWord);
       if (titleSim >= 0.78) {
@@ -1649,7 +1678,8 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
     try {
       const normalizedQ = normalizeQuestionKey(questionText);
-      const activeCorpusVersion = firebaseStub?.corpusVersion || (documents.length > 0 ? `v_corpus_${documents.length}` : 'v_default');
+      const baseCorpusVersion = firebaseStub?.corpusVersion || (documents.length > 0 ? `v_corpus_${documents.length}` : 'v_default');
+      const activeCorpusVersion = `${baseCorpusVersion}__r2`;
 
       // Step 1: Check Firebase canonical Q&A stub cache first so every user receives consistent answers
       let cachedHit: FirebaseQaCacheEntry | null =
@@ -1663,7 +1693,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
         cachedHit = await lookupQaCacheInFirestore(questionText, activeCorpusVersion);
       }
 
-      if (cachedHit && cachedHit.answer) {
+      if (cachedHit && cachedHit.answer && !cachedHit.answer.includes('### Key Details from Knowledge Base')) {
         setThinkingSteps([
           { label: `Matched Firebase Q&A cache (${activeCorpusVersion})`, state: 'done' },
           { label: 'Returning canonical response...', state: 'done' }
@@ -1707,14 +1737,14 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
 
       const scoredChunks = activeChunks.map((chunk) => {
         const { score: lexicalScore, matchedWords } = scoreChunkRelevance(questionText, chunk);
+        if (lexicalScore <= 0) {
+          return { ...chunk, score: 0, matchedWords: [] };
+        }
         const semanticScore =
           Array.isArray(chunk.embedding) && chunk.embedding.length === 768
             ? Math.max(0, cosineSimilarityVectors(queryVec768, chunk.embedding))
             : 0;
-        const combinedScore =
-          semanticScore > 0
-            ? Math.min(1, Math.max(lexicalScore, lexicalScore * 0.65 + semanticScore * 0.35, semanticScore >= 0.45 ? semanticScore : 0))
-            : lexicalScore;
+        const combinedScore = Math.min(1, Math.max(lexicalScore, lexicalScore * 0.8 + semanticScore * 0.2));
         return { ...chunk, score: combinedScore, matchedWords };
       });
 
@@ -1783,7 +1813,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payloadBody,
-          signal: AbortSignal.timeout(20000)
+          signal: AbortSignal.timeout(45000)
         });
       } catch {
         res = null;
@@ -1795,7 +1825,7 @@ Full documentation of the 8-step pipeline, sentence-aware sliding window chunkin
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: payloadBody,
-            signal: AbortSignal.timeout(20000)
+            signal: AbortSignal.timeout(45000)
           });
         } catch {
           res = null;
@@ -3052,23 +3082,11 @@ Searched Firebase Vector DB and found **no matching documents** for **"${questio
             </div>
 
             <div className="space-y-2">
-              <label className="text-xs font-semibold text-slate-300 block">
-                GitHub Fine-Grained Personal Access Token (Write Access)
-              </label>
-              <input
-                type="password"
-                placeholder="github_pat_... or ghp_..."
-                value={ghDraft.token}
-                onChange={(e) => setGhDraft({ ...ghDraft, token: e.target.value })}
-                className={`w-full px-3 py-2 text-xs font-mono rounded-xl border focus:outline-none focus:ring-2 focus:ring-sky-500 ${
-                  isDark ? 'bg-slate-950 border-slate-800 text-white' : 'bg-slate-50 border-slate-300 text-slate-900'
-                }`}
-              />
               <div className="flex items-center justify-between text-[11px] text-slate-400">
                 <span>
-                  {serverGithubConfigured && !ghDraft.token
-                    ? 'Server GITHUB_TOKEN is active. Leave blank to use server secret.'
-                    : <>Readers on other devices need NO token. Uploaders need <code className="text-sky-400">Contents: Read &amp; Write</code> (or Backend Server URL).</>}
+                  {serverGithubConfigured
+                    ? 'Server GITHUB_TOKEN is active and shared across all sessions.'
+                    : 'Server GitHub token is managed via backend environment secrets (never prompted in browser).'}
                 </span>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
@@ -3088,7 +3106,12 @@ Searched Firebase Vector DB and found **no matching documents** for **"${questio
                         const apiRes = await fetch(buildApiUrl('/api/github/test', ghDraft), {
                           method: 'POST',
                           headers: getAdminHeaders({ 'Content-Type': 'application/json' }),
-                          body: JSON.stringify(ghDraft)
+                          body: JSON.stringify({
+                            owner: ghDraft.owner,
+                            repo: ghDraft.repo,
+                            branch: ghDraft.branch,
+                            filePath: ghDraft.filePath
+                          })
                         });
                         if (apiRes.ok) {
                           const data = await apiRes.json();
@@ -3099,7 +3122,7 @@ Searched Firebase Vector DB and found **no matching documents** for **"${questio
                       } catch {
                         // Static hosting fallback
                       }
-                      const res = await testGithubConnection(ghDraft);
+                      const res = await testGithubConnection({ ...ghDraft, token: '' });
                       setGithubTestResult(res);
                       setTestingGithub(false);
                     }}
@@ -3107,13 +3130,6 @@ Searched Firebase Vector DB and found **no matching documents** for **"${questio
                     className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/30 disabled:opacity-50">
                     {testingGithub ? 'Testing...' : 'Test Repo'}
                   </button>
-                  {ghDraft.token && (
-                    <button
-                      onClick={() => setGhDraft({ ...ghDraft, token: '' })}
-                      className="text-rose-400 hover:text-rose-300">
-                      Clear
-                    </button>
-                  )}
                 </div>
               </div>
 

@@ -173,8 +173,8 @@ export function loadGithubSyncConfig(): GithubSyncConfig {
   const detected = detectDefaultGithubRepo();
   const envBackendUrl = normalizeBackendUrl((import.meta as any).env?.VITE_BACKEND_URL || '');
   try {
+    localStorage.removeItem('genie_github_token');
     const raw = localStorage.getItem('genie_github_sync_config');
-    const savedToken = localStorage.getItem('genie_github_token') || '';
     if (raw) {
       const parsed = JSON.parse(raw);
       const parsedOwnerRepo = parsed.repo && String(parsed.repo).includes('/')
@@ -189,7 +189,7 @@ export function loadGithubSyncConfig(): GithubSyncConfig {
         repo: parsedOwnerRepo.repo,
         branch: resolvedBranch,
         filePath: normalizeGithubStorePath(parsed.filePath, resolvedBranch),
-        token: savedToken.trim(),
+        token: '',
         backendUrl: normalizeBackendUrl(parsed.backendUrl) || envBackendUrl
       };
     }
@@ -198,7 +198,7 @@ export function loadGithubSyncConfig(): GithubSyncConfig {
       repo: detected.repo,
       branch: 'main',
       filePath: 'public/global_vector_store.json',
-      token: savedToken.trim(),
+      token: '',
       backendUrl: envBackendUrl
     };
   } catch {
@@ -224,7 +224,7 @@ export function saveGithubSyncConfig(config: GithubSyncConfig): GithubSyncConfig
     repo: parsedRepo.repo,
     branch: resolvedBranch,
     filePath: normalizeGithubStorePath(config.filePath, resolvedBranch),
-    token: (config.token || '').trim(),
+    token: '',
     backendUrl: normalizeBackendUrl(config.backendUrl)
   };
 
@@ -238,11 +238,7 @@ export function saveGithubSyncConfig(config: GithubSyncConfig): GithubSyncConfig
       backendUrl: normalized.backendUrl || ''
     })
   );
-  if (normalized.token) {
-    localStorage.setItem('genie_github_token', normalized.token);
-  } else {
-    localStorage.removeItem('genie_github_token');
-  }
+  localStorage.removeItem('genie_github_token');
   return normalized;
 }
 
